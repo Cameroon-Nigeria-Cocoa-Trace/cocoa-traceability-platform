@@ -356,16 +356,21 @@ export function DashboardWorkflowNav({
 
               {/* Items Grid for this group */}
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                {group.items.map((item) => {
+                {group.items
+                  .filter(
+                    (item) =>
+                      !((isCooperative || userRole === "cooperative") && item.name === "Cooperative Hub")
+                  )
+                  .map((item) => {
                   const Icon = item.icon;
 
                   if (item.isReady) {
                     let itemHref = item.href;
                     if (item.name === "Cooperative Hub") {
-                      itemHref = isCooperative ? "/dashboard/cooperative" : "/dashboard/cooperatives";
+                      itemHref = "/dashboard/cooperatives";
                     } else if (item.href === "/dashboard" && userRole === "admin") {
                       itemHref = "/dashboard/admin";
-                    } else if (item.href === "/dashboard" && isCooperative) {
+                    } else if (item.href === "/dashboard" && (isCooperative || userRole === "cooperative")) {
                       itemHref = "/dashboard/cooperative";
                     } else if (item.href === "/dashboard" && userRole === "agent") {
                       itemHref = "/dashboard/agent";
