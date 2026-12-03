@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   FileText,
@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Building2,
   Scale,
+  Lock,
   X,
 } from "lucide-react";
 import {
@@ -35,6 +36,15 @@ interface CreatePurchaseOrderModalProps {
   onCreated?: (po: PurchaseOrder) => void;
 }
 
+const ROLE_LABELS: Record<string, string> = {
+  cooperative: "Cooperative Society",
+  agent: "Licensed Buying Agent",
+  warehouse: "Export Warehouse",
+  farmer: "Farmer / Producer",
+  buyer: "Verified Buyer",
+  admin: "Platform Administrator",
+};
+
 export function CreatePurchaseOrderModal({
   listing,
   defaultSignerName = "",
@@ -42,9 +52,106 @@ export function CreatePurchaseOrderModal({
   onClose,
   onCreated,
 }: CreatePurchaseOrderModalProps) {
+  const {
+    userRole,
+    userProfile,
+    cooperativeProfile,
+    isCooperative,
+    isAgent,
+    isWarehouse,
+    isAdmin,
+    farms,
+    setSavedSignatureLocal,
+  } = useFirebase();
+
+  const contextRoles = useMemo<CertificateHolderType[]>(() => {
+    const found = new Set<CertificateHolderType>();
+    const add = (r?: string | null) => {
+      if (!r) return;
+      const clean = r.trim().toLowerCase();
+      if (clean && ROLE_LABELS[clean]) {
+        found.add(clean as CertificateHolderType);
+      }
+    };
+
+    add(userProfile?.role);
+    add(userProfile?.accountType);
+    add(userRole);
+    if (isCooperative || cooperativeProfile) {
+      found.add("cooperative");
+    }
+    if (isAgent || userProfile?.agencyId) {
+      found.add("agent");
+    }
+    if (isWarehouse || userProfile?.facilityId) {
+      found.add("warehouse");
+    }
+    if (
+      userProfile?.id &&
+      farms.some((f) => f.farmerId === userProfile.id)
+    ) {
+      found.add("farmer");
+    }
+    if (isAdmin) {
+      found.add("admin");
+    }
+
+    if (found.size === 0) {
+      found.add((userRole || "buyer") as CertificateHolderType);
+    }
+    return Array.from(found);
+  }, [
+    userRole,
+    userProfile,
+    cooperativeProfile,
+    isCooperative,
+    isAgent,
+    isWarehouse,
+    isAdmin,
+    farms,
+  ]);
+
+  const [verifiedRoles, setVerifiedRoles] = useState<CertificateHolderType[] | null>(null);
+  const allowedRoles = useMemo<CertificateHolderType[]>(() => {
+    return verifiedRoles && verifiedRoles.length > 0 ? verifiedRoles : contextRoles;
+  }, [verifiedRoles, contextRoles]);
+
   const [quantityKg, setQuantityKg] = useState<string>(String(listing.quantityAvailableKg || ""));
   const [unitPricePerKg, setUnitPricePerKg] = useState<string>(String(listing.pricePerKg || ""));
-  const [buyerHolderType, setBuyerHolderType] = useState<CertificateHolderType>("cooperative");
+  const [selectedRole, setSelectedRole] = useState<CertificateHolderType | null>(null);
+  const buyerHolderType: CertificateHolderType =
+    selectedRole && allowedRoles.includes(selectedRole)
+      ? selectedRole
+      : allowedRoles[0] || "buyer";
+
+  // Authoritatively resolve user's verified role(s) from server
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const token = await getAuthToken();
+        if (!token || !active) return;
+        const res = await fetch("/api/user/roles", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await res.json();
+        if (
+          active &&
+          res.ok &&
+          data?.success &&
+          Array.isArray(data.roles) &&
+          data.roles.length > 0
+        ) {
+          setVerifiedRoles(data.roles as CertificateHolderType[]);
+        }
+      } catch {
+        // Retain context-derived roles
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [getAuthToken]);
 
   // Buyer Letterhead Fields
   const [companyName, setCompanyName] = useState("");
@@ -52,8 +159,6 @@ export function CreatePurchaseOrderModal({
   const [businessRegistrationNumber, setBusinessRegistrationNumber] = useState("");
   const [logoFile, setLogoFile] = useState<File | null>(null);
   const [logoPreviewUrl, setLogoPreviewUrl] = useState<string | null>(null);
-
-  const { userProfile, setSavedSignatureLocal } = useFirebase();
 
   // Buyer Signature
   const [signature, setSignature] = useState<SignatureFieldState>(() => ({
@@ -375,15 +480,43 @@ export function CreatePurchaseOrderModal({
                     <label className="block font-semibold text-[#10251d] mb-1">
                       Your Buyer Entity Role *
                     </label>
-                    <select
-                      value={buyerHolderType}
-                      onChange={(e) => setBuyerHolderType(e.target.value as CertificateHolderType)}
-                      className="w-full rounded-xl border border-[#dfe7d8] bg-[#f7f8f3] px-3 py-2.5 text-xs font-semibold text-[#10251d] outline-none focus:border-[#2d6130] focus:bg-white"
-                    >
-                      <option value="cooperative">Cooperative Society</option>
-                      <option value="agent">Licensed Buying Agent</option>
-                      <option value="warehouse">Export Warehouse</option>
-                    </select>
+                    {allowedRoles.length <= 1 ? (
+                      <>
+                        <div
+                          className="flex w-full items-center justify-between rounded-xl border border-[#dfe7d8] bg-[#eff3eb] px-3 py-2.5 text-xs font-semibold text-[#10251d]"
+                          aria-readonly="true"
+                        >
+                          <span>
+                            {ROLE_LABELS[buyerHolderType] || buyerHolderType}
+                          </span>
+                          <Lock size={13} className="shrink-0 text-[#57655d]" />
+                        </div>
+                        <p className="mt-1 text-[10px] text-[#57655d]">
+                          Locked to your registered account role
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <select
+                          value={buyerHolderType}
+                          onChange={(e) =>
+                            setSelectedRole(
+                              e.target.value as CertificateHolderType
+                            )
+                          }
+                          className="w-full rounded-xl border border-[#dfe7d8] bg-[#f7f8f3] px-3 py-2.5 text-xs font-semibold text-[#10251d] outline-none focus:border-[#2d6130] focus:bg-white"
+                        >
+                          {allowedRoles.map((roleOpt) => (
+                            <option key={roleOpt} value={roleOpt}>
+                              {ROLE_LABELS[roleOpt] || roleOpt}
+                            </option>
+                          ))}
+                        </select>
+                        <p className="mt-1 text-[10px] text-[#57655d]">
+                          Choose from your {allowedRoles.length} verified roles
+                        </p>
+                      </>
+                    )}
                   </div>
                 </div>
 

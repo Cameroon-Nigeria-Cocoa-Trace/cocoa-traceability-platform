@@ -12,6 +12,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
 import { hasPaidSellerInfoAccess } from "@/services/tradeService";
+import { resolveBuyerEntityIds } from "@/lib/negotiatedSellers";
+import { isCooperativeAuthorizedForHolding } from "@/lib/serverCooperativeAuth";
 import { MarketplaceListing, SellerAccessRecord } from "@/types/traceability";
 
 export async function POST(req: NextRequest) {
@@ -56,10 +58,17 @@ export async function POST(req: NextRequest) {
 
     const listing = listingSnap.data() as MarketplaceListing;
 
-    if (
-      listing.sellerHolderId === buyerUid ||
-      listing.createdByUid === buyerUid
-    ) {
+    const buyerEntityIds = await resolveBuyerEntityIds(buyerUid);
+    const isSellerSelf =
+      buyerEntityIds.has(listing.sellerHolderId) ||
+      (listing.createdByUid ? buyerEntityIds.has(listing.createdByUid) : false) ||
+      (await isCooperativeAuthorizedForHolding(buyerUid, {
+        holderId: listing.sellerHolderId,
+        holderType: listing.sellerHolderType,
+        lotId: listing.lotId,
+      }));
+
+    if (isSellerSelf) {
       return NextResponse.json(
         {
           success: false,
@@ -69,17 +78,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Verify buyer previously paid for seller info for this seller
+    // Verify buyer previously paid for seller info OR completed a prior trade/transfer with this seller
     const paidAccess = await hasPaidSellerInfoAccess(
       buyerUid,
-      listing.sellerHolderId
+      listing.sellerHolderId,
+      listing.listingId
     );
     if (!paidAccess.hasAccess) {
       return NextResponse.json(
         {
           success: false,
           error:
-            "You must have previously paid for this seller's contact info before requesting a trade from this tab.",
+            "You must have previously paid for this seller's contact info or completed a prior transaction/transfer with them before requesting a trade from this tab.",
         },
         { status: 403 }
       );
@@ -102,7 +112,10 @@ export async function POST(req: NextRequest) {
           accessRecord: existing,
         });
       }
-      if (existing.accessStatus === "active") {
+      if (
+        existing.accessStatus === "active" &&
+        listing.listingStatus === "under_negotiation"
+      ) {
         return NextResponse.json({
           success: true,
           alreadyConfirmed: true,

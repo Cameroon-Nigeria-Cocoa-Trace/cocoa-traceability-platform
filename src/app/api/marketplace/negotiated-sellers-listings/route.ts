@@ -2,14 +2,17 @@
  * Negotiated Sellers' Other Cocoa Listings API Route
  * Endpoint: /api/marketplace/negotiated-sellers-listings
  *
- * Returns other marketplace cocoa listings belonging to sellers for whom
- * the authenticated buyer has previously paid for seller contact information.
+ * Returns other marketplace cocoa listings belonging to sellers with whom
+ * the authenticated buyer has previously unlocked contact info OR completed
+ * a cocoa trade, purchase order, or certificate transfer (including legacy
+ * transactions completed before the current pipeline).
  */
 
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
-import { MarketplaceListing, SellerAccessRecord } from "@/types/traceability";
+import { collectBuyerPriorSellerRelations } from "@/lib/negotiatedSellers";
+import { MarketplaceListing } from "@/types/traceability";
 
 export interface UnlockedSellerContact {
   sellerHolderId: string;
@@ -49,28 +52,37 @@ export interface NegotiatedSellerOtherListing {
   };
 }
 
-function isValidPaidAccessRecord(rec: SellerAccessRecord): boolean {
-  if (rec.accessStatus === "revoked" || rec.status === "revoked") {
-    return false;
+function firstNonEmptyString(
+  obj: Record<string, unknown>,
+  keys: string[]
+): string {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
   }
-  if (rec.accessType === "repeat_buyer_trade_request") {
-    return false;
+  return "";
+}
+
+function buildLocationFromRecord(obj: Record<string, unknown>): string {
+  const parts = [
+    firstNonEmptyString(obj, ["village", "city", "town"]),
+    firstNonEmptyString(obj, ["region", "state", "province"]),
+  ].filter(Boolean);
+
+  if (parts.length > 0) {
+    return `${parts.join(", ")}, Cameroon`;
   }
-  const feePaid = Number(rec.feePaid ?? 0);
-  const amountPaid = Number(rec.amountPaid ?? 0);
-  return (
-    feePaid > 0 ||
-    amountPaid > 0 ||
-    Boolean(rec.paymentReference) ||
-    Boolean(rec.paymentId) ||
-    rec.accessType === "flutterwave_seller_info_access" ||
-    rec.accessType === "off_platform_negotiation" ||
-    rec.accessType === "on_platform_purchase"
-  );
+  const direct = firstNonEmptyString(obj, ["location", "address"]);
+  return direct || "";
 }
 
 async function resolveSellerContactInfo(
   sellerHolderId: string,
+  sellerAliasIds: Set<string>,
+  sellerUidIds: Set<string>,
+  isOrgSeller: boolean,
   sampleListing?: MarketplaceListing
 ): Promise<{
   sellerHolderType: string;
@@ -83,9 +95,21 @@ async function resolveSellerContactInfo(
   let phone = "";
   let email = "";
   let location = "Cameroon";
-  const sellerHolderType = sampleListing?.sellerHolderType || "farmer";
+  const sellerHolderType =
+    sampleListing?.sellerHolderType || (isOrgSeller ? "cooperative" : "farmer");
 
-  // 1. Try farm record linked via lot or farmerId
+  const candidateIds = Array.from(
+    new Set<string>([
+      sellerHolderId,
+      ...Array.from(sellerAliasIds),
+      ...Array.from(sellerUidIds),
+      ...(isOrgSeller && sampleListing?.createdByUid
+        ? [sampleListing.createdByUid]
+        : []),
+    ].filter(Boolean))
+  );
+
+  // 1. Check farm record via sampleListing lotId or farmerId alias
   try {
     if (sampleListing?.lotId) {
       const lotSnap = await firebaseAdminDb
@@ -99,69 +123,124 @@ async function resolveSellerContactInfo(
           .doc(lotData.farmId)
           .get();
         if (farmSnap.exists) {
-          const farm = farmSnap.data() || {};
-          if (farm.farmerId === sellerHolderId) {
-            contactName = typeof farm.farmerName === "string" ? farm.farmerName.trim() : "";
-            phone = typeof farm.farmerPhone === "string" ? farm.farmerPhone.trim() : "";
-            email = typeof farm.farmerEmail === "string" ? farm.farmerEmail.trim() : "";
-            const locParts = [
-              typeof farm.village === "string" ? farm.village.trim() : "",
-              typeof farm.region === "string" ? farm.region.trim() : "",
-              "Cameroon",
-            ].filter(Boolean);
-            if (locParts.length > 0) location = locParts.join(", ");
+          const farm = (farmSnap.data() || {}) as Record<string, unknown>;
+          const farmerId =
+            typeof farm.farmerId === "string" ? farm.farmerId.trim() : "";
+          if (farmerId && sellerAliasIds.has(farmerId)) {
+            contactName = firstNonEmptyString(farm, ["farmerName", "farmName"]);
+            phone = firstNonEmptyString(farm, ["farmerPhone", "phone"]);
+            email = firstNonEmptyString(farm, ["farmerEmail", "email"]);
+            const farmLoc = buildLocationFromRecord(farm);
+            if (farmLoc) location = farmLoc;
           }
         }
       }
     }
 
-    if (!contactName && !phone && !email) {
-      const farmsByFarmer = await firebaseAdminDb
-        .collection("farms")
-        .where("farmerId", "==", sellerHolderId)
-        .limit(1)
-        .get();
-      if (!farmsByFarmer.empty) {
-        const farm = farmsByFarmer.docs[0].data() || {};
-        contactName = typeof farm.farmerName === "string" ? farm.farmerName.trim() : "";
-        phone = typeof farm.farmerPhone === "string" ? farm.farmerPhone.trim() : "";
-        email = typeof farm.farmerEmail === "string" ? farm.farmerEmail.trim() : "";
-        const locParts = [
-          typeof farm.village === "string" ? farm.village.trim() : "",
-          typeof farm.region === "string" ? farm.region.trim() : "",
-          "Cameroon",
-        ].filter(Boolean);
-        if (locParts.length > 0) location = locParts.join(", ");
+    if (!contactName && !phone && !email && candidateIds.length > 0) {
+      for (let i = 0; i < candidateIds.length; i += 10) {
+        const chunk = candidateIds.slice(i, i + 10);
+        const farmsByFarmer = await firebaseAdminDb
+          .collection("farms")
+          .where("farmerId", "in", chunk)
+          .limit(1)
+          .get();
+        if (!farmsByFarmer.empty) {
+          const farm = (farmsByFarmer.docs[0].data() || {}) as Record<
+            string,
+            unknown
+          >;
+          contactName = firstNonEmptyString(farm, ["farmerName", "farmName"]);
+          phone = firstNonEmptyString(farm, ["farmerPhone", "phone"]);
+          email = firstNonEmptyString(farm, ["farmerEmail", "email"]);
+          const farmLoc = buildLocationFromRecord(farm);
+          if (farmLoc) location = farmLoc;
+          break;
+        }
       }
     }
   } catch {
-    // Fall through to user profile lookup
+    // Fall through to organization & user profile lookups
   }
 
-  // 2. Fallback / enrich from users collection
-  if (!contactName || (!phone && !email)) {
+  // 2. Check organization collections (cooperatives, agents, warehouses)
+  if (!contactName || (!phone && !email) || location === "Cameroon") {
+    const orgCollections = [
+      "cooperatives",
+      "cooperative_organizations",
+      "cooperative_profiles",
+      "agent_profiles",
+      "warehouse_facilities",
+    ];
     try {
-      const userSnap = await firebaseAdminDb.collection("users").doc(sellerHolderId).get();
-      if (userSnap.exists) {
-        const u = userSnap.data() || {};
+      const snaps = await Promise.all(
+        candidateIds.flatMap((cid) =>
+          orgCollections.map((col) =>
+            firebaseAdminDb.collection(col).doc(cid).get().catch(() => null)
+          )
+        )
+      );
+      for (const snap of snaps) {
+        if (!snap || !snap.exists) continue;
+        const data = (snap.data() || {}) as Record<string, unknown>;
         if (!contactName) {
-          contactName =
-            typeof u.displayName === "string" && u.displayName.trim()
-              ? u.displayName.trim()
-              : typeof u.name === "string"
-                ? u.name.trim()
-                : "";
+          contactName = firstNonEmptyString(data, [
+            "name",
+            "cooperativeName",
+            "organizationName",
+            "agencyName",
+            "facilityName",
+            "displayName",
+          ]);
         }
         if (!phone) {
-          phone =
-            typeof u.phone === "string" && u.phone.trim()
-              ? u.phone.trim()
-              : typeof u.phoneNumber === "string"
-                ? u.phoneNumber.trim()
-                : "";
+          phone = firstNonEmptyString(data, [
+            "phone",
+            "phoneNumber",
+            "contactPhone",
+          ]);
         }
-        if (!email && typeof u.email === "string") {
-          email = u.email.trim();
+        if (!email) {
+          email = firstNonEmptyString(data, ["email", "contactEmail"]);
+        }
+        if (location === "Cameroon") {
+          const orgLoc = buildLocationFromRecord(data);
+          if (orgLoc) location = orgLoc;
+        }
+      }
+    } catch {
+      // Fall through to users collection
+    }
+  }
+
+  // 3. Fallback / enrich from users collection
+  if (!contactName || (!phone && !email) || location === "Cameroon") {
+    try {
+      const userSnaps = await Promise.all(
+        candidateIds.map((cid) =>
+          firebaseAdminDb.collection("users").doc(cid).get().catch(() => null)
+        )
+      );
+      for (const userSnap of userSnaps) {
+        if (!userSnap || !userSnap.exists) continue;
+        const u = (userSnap.data() || {}) as Record<string, unknown>;
+        if (!contactName) {
+          contactName = firstNonEmptyString(u, [
+            "cooperativeName",
+            "organizationName",
+            "displayName",
+            "name",
+          ]);
+        }
+        if (!phone) {
+          phone = firstNonEmptyString(u, ["phone", "phoneNumber"]);
+        }
+        if (!email) {
+          email = firstNonEmptyString(u, ["email"]);
+        }
+        if (location === "Cameroon") {
+          const uLoc = buildLocationFromRecord(u);
+          if (uLoc) location = uLoc;
         }
       }
     } catch {
@@ -176,6 +255,28 @@ async function resolveSellerContactInfo(
     email,
     location,
   };
+}
+
+async function queryListingsByFieldChunks(
+  fieldName: string,
+  values: string[]
+): Promise<MarketplaceListing[]> {
+  const results: MarketplaceListing[] = [];
+  for (let i = 0; i < values.length; i += 10) {
+    const chunk = values.slice(i, i + 10);
+    if (chunk.length === 0) continue;
+    const snap = await firebaseAdminDb
+      .collection("marketplaceListings")
+      .where(fieldName, "in", chunk)
+      .get()
+      .catch(() => null);
+    if (snap) {
+      snap.forEach((d) => {
+        results.push(d.data() as MarketplaceListing);
+      });
+    }
+  }
+  return results;
 }
 
 export async function GET(req: NextRequest) {
@@ -194,43 +295,16 @@ export async function GET(req: NextRequest) {
   try {
     const buyerUid = user.userId;
 
-    // 1. Fetch all sellerAccessRecords and purchaseOrders owned by the authenticated buyer
-    const [byBuyerUidSnap, byBuyerIdSnap, buyerPosSnap] = await Promise.all([
-      firebaseAdminDb
-        .collection("sellerAccessRecords")
-        .where("buyerUid", "==", buyerUid)
-        .get(),
-      firebaseAdminDb
-        .collection("sellerAccessRecords")
-        .where("buyerId", "==", buyerUid)
-        .get(),
-      firebaseAdminDb
-        .collection("purchaseOrders")
-        .where("buyerId", "==", buyerUid)
-        .get(),
-    ]);
+    // 1. Collect all sellers with whom this buyer has prior paid access OR
+    // completed trades / purchase orders / certificate transfers (including legacy records).
+    const {
+      buyerEntityIds,
+      sellerRelations,
+      tradeRequestByListingId,
+      poByListingId,
+    } = await collectBuyerPriorSellerRelations(buyerUid);
 
-    const accessMap = new Map<string, SellerAccessRecord>();
-    const tradeRequestByListingId = new Map<string, SellerAccessRecord>();
-
-    for (const d of [...byBuyerUidSnap.docs, ...byBuyerIdSnap.docs]) {
-      const rec = d.data() as SellerAccessRecord;
-      if (rec.accessType === "repeat_buyer_trade_request") {
-        const existingReq = tradeRequestByListingId.get(rec.listingId);
-        const existingTs = existingReq?.updatedAt || existingReq?.createdAt || "";
-        const nextTs = rec.updatedAt || rec.createdAt || "";
-        if (!existingReq || nextTs >= existingTs) {
-          tradeRequestByListingId.set(rec.listingId, rec);
-        }
-        continue;
-      }
-
-      if (isValidPaidAccessRecord(rec)) {
-        accessMap.set(d.id, rec);
-      }
-    }
-
-    if (accessMap.size === 0) {
+    if (sellerRelations.length === 0) {
       return NextResponse.json({
         success: true,
         unlockedSellers: [],
@@ -239,126 +313,107 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // Index buyer's non-cancelled purchase orders by listingId (newest first)
-    const poByListingId = new Map<
-      string,
-      { poId: string; poNumber: string; status: string; createdAt: string }
-    >();
-    for (const d of buyerPosSnap.docs) {
-      const po = d.data() as {
-        poId?: string;
-        poNumber?: string;
-        listingId?: string;
-        status?: string;
-        createdAt?: string;
-      };
-      if (!po.listingId || !po.poId || po.status === "cancelled") continue;
-      const existingPo = poByListingId.get(po.listingId);
-      if (!existingPo || (po.createdAt || "") >= existingPo.createdAt) {
-        poByListingId.set(po.listingId, {
-          poId: po.poId,
-          poNumber: po.poNumber || po.poId,
-          status: po.status || "po_submitted",
-          createdAt: po.createdAt || "",
-        });
-      }
-    }
-
-    // 2. Group paid access records by sellerHolderId and track which listingIds were already paid for
-    const sellerAccessSummary = new Map<
-      string,
-      {
-        paidListingIds: Set<string>;
-        lastAccessGrantedAt: string;
-      }
-    >();
-
-    for (const rec of accessMap.values()) {
-      const sellerId = (rec.sellerHolderId || rec.sellerId || "").trim();
-      if (!sellerId || sellerId === buyerUid) continue;
-
-      const existing = sellerAccessSummary.get(sellerId) || {
-        paidListingIds: new Set<string>(),
-        lastAccessGrantedAt: "",
-      };
-
-      if (rec.listingId) {
-        existing.paidListingIds.add(rec.listingId);
-      }
-
-      const grantedAt = rec.accessGrantedAt || rec.createdAt || "";
-      if (grantedAt && grantedAt > existing.lastAccessGrantedAt) {
-        existing.lastAccessGrantedAt = grantedAt;
-      }
-
-      sellerAccessSummary.set(sellerId, existing);
-    }
-
-    const sellerIds = Array.from(sellerAccessSummary.keys());
-    if (sellerIds.length === 0) {
-      return NextResponse.json({
-        success: true,
-        unlockedSellers: [],
-        otherListings: [],
-        count: 0,
-      });
-    }
-
-    // 3. Query marketplaceListings for each unlocked seller and collect OTHER listings
+    // 2. Query marketplaceListings for each unlocked / transacted seller and collect OTHER listings
     const unlockedSellers: UnlockedSellerContact[] = [];
     const otherListings: NegotiatedSellerOtherListing[] = [];
+    const seenReturnedListingIds = new Set<string>();
 
-    for (const sellerId of sellerIds) {
-      const summary = sellerAccessSummary.get(sellerId)!;
+    for (const rel of sellerRelations) {
+      const aliasList = Array.from(rel.sellerAliasIds);
+      const uidList = rel.isOrgSeller ? Array.from(rel.sellerUidIds) : [];
 
-      const listingsSnap = await firebaseAdminDb
-        .collection("marketplaceListings")
-        .where("sellerHolderId", "==", sellerId)
-        .get();
+      const [byHolderListings, byCreatorListings] = await Promise.all([
+        queryListingsByFieldChunks("sellerHolderId", aliasList),
+        uidList.length > 0
+          ? queryListingsByFieldChunks("createdByUid", uidList)
+          : Promise.resolve([] as MarketplaceListing[]),
+      ]);
 
-      const allSellerListings = listingsSnap.docs
-        .map((d) => d.data() as MarketplaceListing)
-        .filter(
-          (l) =>
-            l.listingStatus !== "cancelled" &&
-            l.listingStatus !== "expired" &&
-            l.createdByUid !== buyerUid
-        );
+      const sellerListingMap = new Map<string, MarketplaceListing>();
+      for (const l of [...byHolderListings, ...byCreatorListings]) {
+        if (!l?.listingId) continue;
+        if (l.listingStatus === "cancelled" || l.listingStatus === "expired") {
+          continue;
+        }
+        // Exclude listings owned by the buyer themselves under any entity alias
+        if (
+          buyerEntityIds.has(l.sellerHolderId) ||
+          (l.createdByUid && buyerEntityIds.has(l.createdByUid))
+        ) {
+          continue;
+        }
+        sellerListingMap.set(l.listingId, l);
+      }
 
-      // Filter strictly to OTHER listings (not the exact listing(s) originally paid for)
-      const sellerOtherListings = allSellerListings.filter(
-        (l) => !summary.paidListingIds.has(l.listingId)
-      );
+      const allSellerListings = Array.from(sellerListingMap.values());
+
+      // Filter to OTHER listings: exclude exact listingIds already paid/completed,
+      // and exclude sold listings matching already-transferred lotId/sourceHoldingId
+      // unless there is an active repeat-buyer trade request or PO on that listing.
+      const sellerOtherListings = allSellerListings.filter((l) => {
+        if (seenReturnedListingIds.has(l.listingId)) return false;
+
+        const hasActiveRepeatState =
+          tradeRequestByListingId.has(l.listingId) ||
+          poByListingId.has(l.listingId);
+
+        if (rel.excludedListingIds.has(l.listingId) && !hasActiveRepeatState) {
+          return false;
+        }
+
+        const isSoldOut =
+          l.listingStatus === "sold" || (Number(l.quantityAvailableKg) || 0) <= 0;
+        if (isSoldOut && !hasActiveRepeatState) {
+          if (
+            (l.lotId && rel.excludedSoldLotIds.has(l.lotId)) ||
+            (l.sourceHoldingId && rel.excludedSoldHoldingIds.has(l.sourceHoldingId))
+          ) {
+            return false;
+          }
+        }
+
+        return true;
+      });
 
       const sampleListing = sellerOtherListings[0] || allSellerListings[0];
-      const contact = await resolveSellerContactInfo(sellerId, sampleListing);
+      const contact = await resolveSellerContactInfo(
+        rel.canonicalSellerId,
+        rel.sellerAliasIds,
+        rel.sellerUidIds,
+        rel.isOrgSeller,
+        sampleListing
+      );
 
       unlockedSellers.push({
-        sellerHolderId: sellerId,
+        sellerHolderId: rel.canonicalSellerId,
         sellerHolderType: contact.sellerHolderType,
         contactName: contact.contactName,
         phone: contact.phone,
         email: contact.email,
         location: contact.location,
-        paidListingsCount: summary.paidListingIds.size,
-        lastAccessGrantedAt: summary.lastAccessGrantedAt,
+        paidListingsCount: Math.max(
+          rel.excludedListingIds.size,
+          rel.priorDealsCount
+        ),
+        lastAccessGrantedAt: rel.lastInteractionAt,
         otherListingsCount: sellerOtherListings.length,
       });
 
       for (const listing of sellerOtherListings) {
+        seenReturnedListingIds.add(listing.listingId);
         const reqRec = tradeRequestByListingId.get(listing.listingId);
         const poRec = poByListingId.get(listing.listingId);
 
         otherListings.push({
           listing,
           sellerContact: {
-            sellerHolderId: sellerId,
+            sellerHolderId: rel.canonicalSellerId,
             sellerHolderType: contact.sellerHolderType,
             contactName: contact.contactName,
             phone: contact.phone,
             email: contact.email,
             location: contact.location,
-            lastAccessGrantedAt: summary.lastAccessGrantedAt,
+            lastAccessGrantedAt: rel.lastInteractionAt,
           },
           tradeRequest: reqRec
             ? {

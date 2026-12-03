@@ -41,6 +41,8 @@ import {
   Star,
   MessageSquare,
   FileText,
+  Handshake,
+  Clock,
 } from "lucide-react";
 import { CocoaGradeCard } from "@/components/CocoaGradeInfo";
 import { CreatePurchaseOrderModal } from "@/components/trades/CreatePurchaseOrderModal";
@@ -88,8 +90,13 @@ export default function ProductDetailPage() {
   const [sellerPaySubmitting, setSellerPaySubmitting] = useState(false);
   const [sellerPayError, setSellerPayError] = useState<string | null>(null);
 
-  // Purchase Order Modal State (Stage 1 after paying for seller info)
+  // Purchase Order Modal State (Stage 1 after paying for seller info / seller negotiation approval)
   const [showPoModal, setShowPoModal] = useState(false);
+
+  // Repeat/New Negotiation Request State (when listing is available & seller contact is already unlocked)
+  const [startingNegotiation, setStartingNegotiation] = useState(false);
+  const [negotiationFeedback, setNegotiationFeedback] = useState<string | null>(null);
+  const [negotiationError, setNegotiationError] = useState<string | null>(null);
 
   // Reviews & Ratings State
   const [reviews, setReviews] = useState<MarketplaceReview[]>([]);
@@ -313,12 +320,64 @@ export default function ProductDetailPage() {
     }
 
     setFlowHandled(true);
-    if (hasSellerAccess && listing.quantityAvailableKg > 0) {
+    const hasActiveNegotiation = Boolean(
+      sellerInfo?.negotiationState?.hasActiveNegotiationForListing
+    );
+    if (
+      listing.listingStatus === "under_negotiation" &&
+      hasSellerAccess &&
+      hasActiveNegotiation &&
+      listing.quantityAvailableKg > 0
+    ) {
       setShowPoModal(true);
     } else if (listing.listingStatus === "available" && !hasSellerAccess) {
       setShowSellerPayModal(true);
     }
-  }, [flowHandled, loading, sellerAccessChecked, listing, user, hasSellerAccess]);
+  }, [flowHandled, loading, sellerAccessChecked, listing, user, hasSellerAccess, sellerInfo]);
+
+  // Request starting (or restarting) a negotiation with a previously unlocked seller while listing is available
+  const handleStartNegotiation = async () => {
+    if (!listing) return;
+    setStartingNegotiation(true);
+    setNegotiationFeedback(null);
+    setNegotiationError(null);
+
+    try {
+      const token = user ? await user.getIdToken() : null;
+      if (!token) {
+        throw new Error("Please sign in to request a negotiation.");
+      }
+
+      const res = await fetch(
+        "/api/marketplace/negotiated-sellers-listings/start-trade",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ listingId: listing.listingId }),
+        }
+      );
+
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || "Failed to send negotiation request.");
+      }
+
+      setNegotiationFeedback(
+        data.message ||
+          "Negotiation request sent! Once the seller approves, the cocoa moves to Under Negotiation and you can generate your Purchase Order."
+      );
+      await loadListingDetails();
+    } catch (err: unknown) {
+      setNegotiationError(
+        err instanceof Error ? err.message : "Failed to submit negotiation request."
+      );
+    } finally {
+      setStartingNegotiation(false);
+    }
+  };
 
   // Handle Flutterwave Seller Information Access Payment Initiation
   const handleInitiateSellerPayment = async () => {
@@ -532,17 +591,38 @@ export default function ProductDetailPage() {
                     </div>
                   );
                 }
+                const negState = sellerInfo?.negotiationState;
+                const hasActiveNegotiation = Boolean(
+                  negState?.hasActiveNegotiationForListing
+                );
+                const isPendingSellerApproval = Boolean(
+                  negState?.pendingTradeRequest
+                );
+                const hasPreviousConcluded = Boolean(
+                  negState?.previousNegotiationConcluded
+                );
+                const activePo = negState?.activePurchaseOrder;
+
                 if (isUnderNegotiation) {
-                  if (hasSellerAccess && !isSold) {
+                  if (hasSellerAccess && hasActiveNegotiation && !isSold) {
                     return (
                       <div className="space-y-2.5">
-                        <button
-                          type="button"
-                          onClick={() => setShowPoModal(true)}
-                          className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#0b3528] py-3 px-4 text-sm font-bold text-white shadow-sm hover:bg-[#144737] cursor-pointer transition whitespace-nowrap"
-                        >
-                          <FileText size={16} /> Generate Purchase Order
-                        </button>
+                        {activePo ? (
+                          <Link
+                            href="/dashboard/trades?tab=orders"
+                            className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#0b3528] py-3 px-4 text-sm font-bold text-white shadow-sm hover:bg-[#144737] transition whitespace-nowrap"
+                          >
+                            <FileText size={16} /> Track PO ({activePo.poNumber})
+                          </Link>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setShowPoModal(true)}
+                            className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#0b3528] py-3 px-4 text-sm font-bold text-white shadow-sm hover:bg-[#144737] cursor-pointer transition whitespace-nowrap"
+                          >
+                            <FileText size={16} /> Generate Purchase Order
+                          </button>
+                        )}
                         <a
                           href="#seller-info-section"
                           className="w-full inline-flex items-center justify-center gap-1.5 rounded-full border border-[#dfe7d8] bg-white py-2 px-4 text-xs font-bold text-[#10251d] hover:bg-[#f0f4ec] transition"
@@ -550,7 +630,7 @@ export default function ProductDetailPage() {
                           <ShieldCheck size={14} className="text-[#2d6130]" /> View Unlocked Seller Contact
                         </a>
                         <p className="text-[11px] text-center text-[#2d6130] font-medium leading-relaxed">
-                          Seller info unlocked. Submit a signed Purchase Order with your agreed terms &amp; letterhead.
+                          This lot is Under Negotiation with you. Submit your signed Purchase Order with agreed terms &amp; letterhead.
                         </p>
                       </div>
                     );
@@ -566,7 +646,7 @@ export default function ProductDetailPage() {
                         <Lock size={16} /> Under Negotiation (Locked)
                       </button>
                       <p className="text-[11px] text-center text-amber-800 font-medium leading-relaxed">
-                        A buyer is actively negotiating this cocoa offering. Seller info &amp; purchase are temporarily disabled.
+                        A buyer is actively negotiating this cocoa offering. New purchase orders are disabled until this negotiation concludes or returns to market.
                       </p>
                     </div>
                   );
@@ -575,22 +655,55 @@ export default function ProductDetailPage() {
                   if (hasSellerAccess) {
                     return (
                       <div className="space-y-2.5">
-                        <button
-                          type="button"
-                          onClick={() => setShowPoModal(true)}
-                          className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#0b3528] py-3 px-4 text-sm font-bold text-white shadow-sm hover:bg-[#144737] cursor-pointer transition whitespace-nowrap"
-                        >
-                          <FileText size={16} /> Generate Purchase Order
-                        </button>
+                        {negotiationFeedback && (
+                          <div className="rounded-2xl border border-[#cdebc2] bg-[#edf7e8] p-2.5 text-[11px] text-[#1d5128] font-medium leading-relaxed">
+                            {negotiationFeedback}
+                          </div>
+                        )}
+                        {negotiationError && (
+                          <div className="rounded-2xl border border-red-200 bg-red-50 p-2.5 text-[11px] text-red-700 font-medium leading-relaxed">
+                            {negotiationError}
+                          </div>
+                        )}
+                        {isPendingSellerApproval ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled
+                              className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-amber-300 bg-amber-50 py-3 px-4 text-sm font-bold text-amber-900 cursor-not-allowed whitespace-nowrap"
+                            >
+                              <Clock size={16} /> Awaiting Seller Confirmation
+                            </button>
+                            <p className="text-[11px] text-center text-amber-800 font-medium leading-relaxed">
+                              Your negotiation request has been sent. Once the seller approves, the lot moves to <strong>Under Negotiation</strong> and you can generate a Purchase Order.
+                            </p>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={startingNegotiation}
+                              onClick={handleStartNegotiation}
+                              className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#0b3528] py-3 px-4 text-sm font-bold text-white shadow-sm hover:bg-[#144737] disabled:opacity-50 cursor-pointer transition whitespace-nowrap"
+                            >
+                              <Handshake size={16} />
+                              {startingNegotiation
+                                ? "Sending Request..."
+                                : hasPreviousConcluded
+                                  ? "Start Another Negotiation"
+                                  : "Start Negotiation"}
+                            </button>
+                            <p className="text-[11px] text-center text-[#57655d] font-medium leading-relaxed">
+                              Seller contact is already unlocked. Request a negotiation first — once the seller approves and the cocoa moves to <strong>Under Negotiation</strong>, you can issue a Purchase Order.
+                            </p>
+                          </>
+                        )}
                         <a
                           href="#seller-info-section"
                           className="w-full inline-flex items-center justify-center gap-1.5 rounded-full border border-[#dfe7d8] bg-white py-2 px-4 text-xs font-bold text-[#10251d] hover:bg-[#f0f4ec] transition"
                         >
                           <ShieldCheck size={14} className="text-[#2d6130]" /> View Unlocked Seller Contact
                         </a>
-                        <p className="text-[11px] text-center text-[#2d6130] font-medium leading-relaxed">
-                          Seller contact unlocked. Generate a Purchase Order once you agree on quantity &amp; price.
-                        </p>
                       </div>
                     );
                   }
@@ -955,7 +1068,7 @@ export default function ProductDetailPage() {
                         ✓ Verified Contact Access Granted
                         {sellerInfo.unlockedViaPreviousSellerAccess && (
                           <span className="block mt-1 text-[11px] font-normal text-[#2d6130]">
-                            Unlocked automatically from your previous paid seller access.
+                            Unlocked automatically from your previous seller access or completed transaction.
                           </span>
                         )}
                       </div>

@@ -215,10 +215,10 @@ export const NegotiatedSellersListingsView = ({
           No previously negotiated sellers yet
         </h3>
         <p className="mt-1 max-w-md text-xs leading-relaxed text-[#57655d]">
-          Once you pay to unlock a seller&apos;s contact information on the
-          marketplace, all other cocoa listings from that seller will appear
-          here so you can start new trades directly without paying for seller
-          info again.
+          Once you complete a cocoa purchase, receive a certificate transfer,
+          or pay to unlock a seller&apos;s contact information, all other cocoa
+          listings from that seller will appear here so you can start new
+          trades directly without paying for seller info again.
         </p>
         <Link
           href="/marketplace"
@@ -242,10 +242,10 @@ export const NegotiatedSellersListingsView = ({
             </div>
             <div>
               <h4 className="text-sm font-bold text-[#10251d]">
-                Other Cocoa Listings from Sellers You Have Paid Info For
+                Other Cocoa Listings from Sellers You Have Traded With or Unlocked
               </h4>
               <p className="mt-1 text-xs leading-relaxed text-[#3c5044]">
-                You have unlocked contact access for{" "}
+                You have established buyer access with{" "}
                 <strong>
                   {unlockedSellers.length}{" "}
                   {unlockedSellers.length === 1 ? "seller" : "sellers"}
@@ -333,7 +333,7 @@ export const NegotiatedSellersListingsView = ({
                 className="rounded-full border border-[#dfe7d8] bg-[#f7f8f3] px-4 py-2 text-xs font-bold text-[#10251d] outline-none focus:border-[#2d6130]"
               >
                 <option value="ALL">
-                  All Unlocked Sellers ({unlockedSellers.length})
+                  All Negotiated Sellers ({unlockedSellers.length})
                 </option>
                 {unlockedSellers.map((seller) => (
                   <option
@@ -385,7 +385,7 @@ export const NegotiatedSellersListingsView = ({
           </h3>
           <p className="mt-1 mx-auto max-w-md text-xs text-[#57655d] leading-relaxed">
             {otherListings.length === 0
-              ? "The sellers you previously paid to unlock have not posted additional cocoa listings beyond the lot(s) you already unlocked. Whenever they publish new lots, they will appear here automatically."
+              ? "The sellers you previously transacted with or unlocked have not posted additional cocoa listings beyond the lot(s) already covered. Whenever they publish new lots, they will appear here automatically."
               : "Try clearing your search or switching the status filter to view all available offerings from your negotiated sellers."}
           </p>
 
@@ -401,7 +401,7 @@ export const NegotiatedSellersListingsView = ({
                     {seller.contactName}
                   </strong>
                   <span className="rounded-full bg-[#edf7e8] border border-[#cdebc2] px-2 py-0.5 text-[10px] font-bold text-[#1d6a45] whitespace-nowrap">
-                    Unlocked
+                    Verified Partner
                   </span>
                 </div>
                 <div className="text-[11px] text-[#57655d] uppercase tracking-wider font-semibold">
@@ -593,7 +593,7 @@ export const NegotiatedSellersListingsView = ({
                     <div className="mt-4 rounded-2xl border border-[#cdebc2] bg-[#f5fbf2] p-3 text-xs space-y-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-1 font-bold text-[#1d6a45] text-[11px]">
-                          <CheckCircle2 size={12} /> Unlocked Seller
+                          <CheckCircle2 size={12} /> Verified Seller Access
                         </span>
                         <span className="text-[10px] font-semibold uppercase text-[#57655d]">
                           {sellerContact.sellerHolderType}

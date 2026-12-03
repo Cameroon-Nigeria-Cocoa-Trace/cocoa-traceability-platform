@@ -154,7 +154,13 @@ export async function GET(req: NextRequest) {
         status?: string;
         createdAt?: string;
       };
-      if (!po.listingId || !po.buyerId || !po.poId || po.status === "cancelled") {
+      if (
+        !po.listingId ||
+        !po.buyerId ||
+        !po.poId ||
+        po.status === "cancelled" ||
+        po.status === "completed"
+      ) {
         continue;
       }
       const key = `${po.listingId}::${po.buyerId}`;

@@ -38,6 +38,8 @@ import {
   isCooperativeAuthorizedForHolding,
   isPlatformAdmin,
 } from "@/lib/serverCooperativeAuth";
+import { resolveBuyerEntityIds } from "@/lib/negotiatedSellers";
+import { resolveUserBuyerRoles } from "@/lib/buyerRoles";
 
 export const PO_COLLECTIONS = {
   PURCHASE_ORDERS: "purchaseOrders",
@@ -533,9 +535,10 @@ export async function createPurchaseOrder(
 
   const listing = listingSnap.data() as MarketplaceListing;
 
+  const buyerEntityIds = await resolveBuyerEntityIds(buyerUid);
   const isSellerSelf =
-    listing.sellerHolderId === buyerUid ||
-    listing.createdByUid === buyerUid ||
+    buyerEntityIds.has(listing.sellerHolderId) ||
+    (listing.createdByUid ? buyerEntityIds.has(listing.createdByUid) : false) ||
     (await isCooperativeAuthorizedForHolding(buyerUid, {
       holderId: listing.sellerHolderId,
       holderType: listing.sellerHolderType,
@@ -550,7 +553,13 @@ export async function createPurchaseOrder(
     throw new Error(`State Error: Listing is "${listing.listingStatus}" and no longer open for purchase orders.`);
   }
 
-  // Strictly enforce paid seller info prerequisite!
+  if (listing.listingStatus !== "under_negotiation") {
+    throw new Error(
+      `State Error: This cocoa listing is currently "${listing.listingStatus}", not Under Negotiation. Please start a negotiation and wait for seller approval before generating a Purchase Order.`
+    );
+  }
+
+  // Strictly enforce paid seller info OR prior completed trade/transfer prerequisite!
   const accessCheck = await hasPaidSellerInfoAccess(buyerUid, listing.sellerHolderId, listingId);
   if (!accessCheck.hasAccess) {
     throw new Error(
@@ -558,8 +567,7 @@ export async function createPurchaseOrder(
     );
   }
 
-  // Verify buyer is specifically authorized on THIS listing:
-  // Either they paid for this exact listing, OR the seller confirmed their "Start Trade" request on it.
+  // Verify buyer has an ACTIVE (non-concluded, non-pending) negotiation lock on THIS listing:
   const listingAccessSnap = await firebaseAdminDb
     .collection(PO_COLLECTIONS.SELLER_ACCESS_RECORDS)
     .where("listingId", "==", listingId)
@@ -569,27 +577,37 @@ export async function createPurchaseOrder(
     (d) => d.data() as { buyerId?: string; buyerUid?: string; accessStatus?: string; status?: string; accessType?: string }
   );
 
-  const buyerDirectRecord = listingAccessRecords.find(
+  const buyerRecordsForListing = listingAccessRecords.filter(
     (r) =>
-      (r.buyerUid === buyerUid || r.buyerId === buyerUid) &&
-      r.accessStatus !== "revoked" &&
-      r.status !== "revoked" &&
-      r.accessStatus !== "declined" &&
-      r.accessStatus !== "deal_fell_through"
+      (r.buyerUid && buyerEntityIds.has(r.buyerUid)) ||
+      (r.buyerId && buyerEntityIds.has(r.buyerId))
   );
 
-  const hasDirectListingAuth =
-    Boolean(buyerDirectRecord) &&
-    buyerDirectRecord?.accessStatus !== "pending_seller_confirmation";
+  const terminalOrInactiveStatuses = new Set([
+    "revoked",
+    "declined",
+    "deal_fell_through",
+    "deal_fell_through_pending",
+    "concluded_sold",
+    "pending_seller_confirmation",
+  ]);
 
-  if (!hasDirectListingAuth) {
-    if (buyerDirectRecord?.accessStatus === "pending_seller_confirmation") {
+  const activeBuyerRecord = buyerRecordsForListing.find((r) => {
+    const st = String(r.accessStatus || r.status || "").trim();
+    return st === "active" || (Boolean(st) && !terminalOrInactiveStatuses.has(st));
+  });
+
+  if (!activeBuyerRecord) {
+    const isPendingSellerApproval = buyerRecordsForListing.some(
+      (r) => r.accessStatus === "pending_seller_confirmation"
+    );
+    if (isPendingSellerApproval) {
       throw new Error(
         "Authorization Error: Your trade request for this listing is still awaiting seller confirmation before you can create a Purchase Order."
       );
     }
     throw new Error(
-      "Authorization Error: Please click 'Start Trade' on this listing and wait for the seller to confirm before generating a Purchase Order."
+      "Authorization Error: Please start a negotiation on this listing and wait for seller confirmation before generating a Purchase Order."
     );
   }
 
@@ -599,10 +617,20 @@ export async function createPurchaseOrder(
     );
   }
 
-  // Validate transfer route if certified
-  const validBuyerHolderType: CertificateHolderType = (
-    input.buyerHolderType || "cooperative"
-  ).trim() as CertificateHolderType;
+  // Lock/validate buyerHolderType strictly against the authenticated user's verified platform role(s)
+  const { roles: allowedRoles, primaryRole } = await resolveUserBuyerRoles(buyerUid);
+  const requestedRole = (input.buyerHolderType || "").trim().toLowerCase() as CertificateHolderType;
+
+  if (requestedRole && !allowedRoles.includes(requestedRole)) {
+    throw new Error(
+      `Authorization Error: You are not authorized to issue a Purchase Order under role "${requestedRole}". Allowed role(s): ${allowedRoles.join(", ")}.`
+    );
+  }
+
+  const validBuyerHolderType: CertificateHolderType =
+    allowedRoles.length === 1
+      ? allowedRoles[0]
+      : requestedRole || primaryRole;
 
   const sellerContact = await resolveSellerContactSnapshot(listing);
 
@@ -2036,19 +2064,23 @@ export async function confirmDeliveryByBuyer(input: {
     const tradeRef = po.tradeId
       ? firebaseAdminDb.collection(PO_COLLECTIONS.TRADES).doc(po.tradeId)
       : null;
-    const accRef1 = firebaseAdminDb
-      .collection(PO_COLLECTIONS.SELLER_ACCESS_RECORDS)
-      .doc(`SAR-${po.listingId}-${buyerUid}`);
-    const accRef2 = firebaseAdminDb
-      .collection(PO_COLLECTIONS.SELLER_ACCESS_RECORDS)
-      .doc(`acc_${po.listingId}_${buyerUid}`);
+    const candidateBuyerIds = Array.from(
+      new Set<string>([buyerUid, po.buyerId].filter((v): v is string => Boolean(v && v.trim())))
+    );
+    const candidateAccessDocIds = candidateBuyerIds.flatMap((bid) => [
+      `SAR-${po.listingId}-${bid}`,
+      `acc_${po.listingId}_${bid}`,
+      `req_${po.listingId}_${bid}`,
+    ]);
+    const accRefs = candidateAccessDocIds.map((docId) =>
+      firebaseAdminDb.collection(PO_COLLECTIONS.SELLER_ACCESS_RECORDS).doc(docId)
+    );
 
-    const [listingSnap, dnSnap, tradeSnap, accSnap1, accSnap2] = await Promise.all([
+    const [listingSnap, dnSnap, tradeSnap, ...accSnaps] = await Promise.all([
       tx.get(listingRef),
       dnRef ? tx.get(dnRef) : Promise.resolve(null),
       tradeRef ? tx.get(tradeRef) : Promise.resolve(null),
-      tx.get(accRef1),
-      tx.get(accRef2),
+      ...accRefs.map((ref) => tx.get(ref)),
     ]);
 
     const now = new Date().toISOString();
@@ -2100,15 +2132,14 @@ export async function confirmDeliveryByBuyer(input: {
       );
     }
 
-    for (const [accRef, accSnap] of [
-      [accRef1, accSnap1],
-      [accRef2, accSnap2],
-    ] as const) {
-      if (accSnap.exists) {
+    for (let i = 0; i < accRefs.length; i++) {
+      const accSnap = accSnaps[i];
+      if (accSnap && accSnap.exists) {
         tx.update(
-          accRef,
+          accRefs[i],
           cleanData({
             accessStatus: "concluded_sold",
+            status: "concluded_sold",
             dealOutcome: "sold",
             soldQuantityKg: po.quantityKg,
             agreedPricePerKg: po.unitPricePerKg,

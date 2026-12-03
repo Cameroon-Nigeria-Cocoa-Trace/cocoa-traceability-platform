@@ -56,7 +56,10 @@ export async function POST(req: NextRequest) {
         typeof body?.buyerEmail === "string" && body.buyerEmail.trim()
           ? body.buyerEmail.trim()
           : undefined,
-      buyerHolderType: body?.buyerHolderType || "cooperative",
+      buyerHolderType:
+        typeof body?.buyerHolderType === "string" && body.buyerHolderType.trim()
+          ? body.buyerHolderType.trim()
+          : "",
       quantityKg: Number(body?.quantityKg),
       unitPricePerKg: Number(body?.unitPricePerKg),
       buyerLetterhead: {

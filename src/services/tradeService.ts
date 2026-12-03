@@ -57,6 +57,7 @@ import {
   isCooperativeAuthorizedForHolding,
   isPlatformAdmin,
 } from "@/lib/serverCooperativeAuth";
+import { verifyBuyerHasPriorSellerAccess, resolveBuyerEntityIds } from "@/lib/negotiatedSellers";
 
 export function cleanData<T>(obj: T): T {
   if (obj === null || typeof obj !== "object") {
@@ -684,78 +685,30 @@ export async function paySellerInfoAccessFee(
 
 /**
  * Checks whether an authenticated buyer has a valid, non-revoked paid SellerAccessRecord
- * for a given seller (either for this specific listing or a prior listing from the same seller).
+ * OR a prior completed trade, purchase order, or certificate transfer with a given seller
+ * (either for this specific listing or a prior listing/lot from the same seller).
  */
 export async function hasPaidSellerInfoAccess(
   buyerUid: string,
   sellerHolderId: string,
   listingId?: string
 ): Promise<{ hasAccess: boolean; accessRecord?: SellerAccessRecord }> {
-  const cleanBuyerUid = buyerUid.trim();
-  const cleanSellerId = sellerHolderId.trim();
-  const cleanListingId = listingId?.trim();
+  return verifyBuyerHasPriorSellerAccess(buyerUid, sellerHolderId, listingId);
+}
 
-  if (!cleanBuyerUid || !cleanSellerId) {
-    return { hasAccess: false };
-  }
-
-  // Query both buyerUid and buyerId fields to cover Flutterwave and legacy records
-  const [byBuyerUidSnap, byBuyerIdSnap] = await Promise.all([
-    firebaseAdminDb
-      .collection(COLLECTIONS.SELLER_ACCESS_RECORDS)
-      .where("buyerUid", "==", cleanBuyerUid)
-      .get(),
-    firebaseAdminDb
-      .collection(COLLECTIONS.SELLER_ACCESS_RECORDS)
-      .where("buyerId", "==", cleanBuyerUid)
-      .get(),
-  ]);
-
-  const recordMap = new Map<string, SellerAccessRecord>();
-  for (const d of [...byBuyerUidSnap.docs, ...byBuyerIdSnap.docs]) {
-    recordMap.set(d.id, d.data() as SellerAccessRecord);
-  }
-
-  const isPaidAndValid = (rec: SellerAccessRecord): boolean => {
-    if (rec.accessStatus === "revoked" || rec.status === "revoked") {
-      return false;
-    }
-    const feePaid = Number(rec.feePaid ?? 0);
-    const amountPaid = Number(rec.amountPaid ?? 0);
-    const hasPaidEvidence =
-      feePaid > 0 ||
-      amountPaid > 0 ||
-      Boolean(rec.paymentReference) ||
-      Boolean(rec.paymentId) ||
-      rec.accessType === "flutterwave_seller_info_access" ||
-      rec.accessType === "off_platform_negotiation" ||
-      rec.accessType === "on_platform_purchase";
-    return hasPaidEvidence;
-  };
-
-  let matchedSellerRecord: SellerAccessRecord | undefined;
-
-  for (const rec of recordMap.values()) {
-    if (!isPaidAndValid(rec)) continue;
-
-    // Exact listing match takes highest priority
-    if (cleanListingId && rec.listingId === cleanListingId) {
-      return { hasAccess: true, accessRecord: rec };
-    }
-
-    // Previously paid access for the same seller unlocks their contact info across their listings
-    if (rec.sellerHolderId === cleanSellerId || rec.sellerId === cleanSellerId) {
-      if (!matchedSellerRecord) {
-        matchedSellerRecord = rec;
-      }
-    }
-  }
-
-  if (matchedSellerRecord) {
-    return { hasAccess: true, accessRecord: matchedSellerRecord };
-  }
-
-  return { hasAccess: false };
+export interface ListingNegotiationState {
+  hasActiveNegotiationForListing: boolean;
+  pendingTradeRequest: boolean;
+  previousNegotiationConcluded: boolean;
+  declinedTradeRequest: {
+    declinedAt?: string;
+    declineReason?: string;
+  } | null;
+  activePurchaseOrder: {
+    poId: string;
+    poNumber: string;
+    status: string;
+  } | null;
 }
 
 /**
@@ -775,6 +728,7 @@ export async function getSellerInfoForListing(
   location: string;
   accessGrantedAt: string;
   unlockedViaPreviousSellerAccess?: boolean;
+  negotiationState?: ListingNegotiationState;
 }> {
   if (typeof buyerUid !== "string" || !buyerUid.trim()) {
     throw new Error("Authentication Error: A verified user is required.");
@@ -833,6 +787,104 @@ export async function getSellerInfoForListing(
       new Date().toISOString();
     unlockedViaPreviousSellerAccess =
       accessCheck.accessRecord.listingId !== cleanListingId;
+  }
+
+  let negotiationState: ListingNegotiationState | undefined = undefined;
+  if (!isSeller) {
+    try {
+      const buyerEntityIds = await resolveBuyerEntityIds(verifiedBuyerUid);
+      const [listingAccSnap, listingPosSnap] = await Promise.all([
+        firebaseAdminDb
+          .collection(COLLECTIONS.SELLER_ACCESS_RECORDS)
+          .where("listingId", "==", cleanListingId)
+          .get(),
+        firebaseAdminDb
+          .collection("purchaseOrders")
+          .where("listingId", "==", cleanListingId)
+          .get(),
+      ]);
+
+      const buyerRecs = listingAccSnap.docs
+        .map((d) => d.data() as SellerAccessRecord)
+        .filter(
+          (r) =>
+            (r.buyerUid && buyerEntityIds.has(r.buyerUid)) ||
+            (r.buyerId && buyerEntityIds.has(r.buyerId))
+        );
+
+      const buyerPos = listingPosSnap.docs
+        .map(
+          (d) =>
+            d.data() as {
+              poId?: string;
+              poNumber?: string;
+              buyerId?: string;
+              status?: string;
+              createdAt?: string;
+            }
+        )
+        .filter((po) => po.buyerId && buyerEntityIds.has(po.buyerId));
+
+      const hasActiveAccessRecord = buyerRecs.some((r) => {
+        const st = String(r.accessStatus || r.status || "").trim();
+        return st === "active";
+      });
+      const hasActiveNegotiationForListing =
+        listing.listingStatus === "under_negotiation" && hasActiveAccessRecord;
+
+      const pendingTradeRequest = buyerRecs.some(
+        (r) => r.accessStatus === "pending_seller_confirmation"
+      );
+
+      const previousNegotiationConcluded =
+        buyerRecs.some(
+          (r) =>
+            r.accessStatus === "concluded_sold" ||
+            r.accessStatus === "deal_fell_through" ||
+            r.accessStatus === "deal_fell_through_pending"
+        ) || buyerPos.some((po) => po.status === "completed");
+
+      const declinedRec = buyerRecs
+        .filter((r) => r.accessStatus === "declined")
+        .sort((a, b) =>
+          (b.updatedAt || b.createdAt || "").localeCompare(
+            a.updatedAt || a.createdAt || ""
+          )
+        )[0];
+
+      const activePo = buyerPos
+        .filter(
+          (po) =>
+            po.poId &&
+            po.status !== "cancelled" &&
+            po.status !== "completed"
+        )
+        .sort((a, b) =>
+          (b.createdAt || "").localeCompare(a.createdAt || "")
+        )[0];
+
+      negotiationState = {
+        hasActiveNegotiationForListing,
+        pendingTradeRequest,
+        previousNegotiationConcluded,
+        declinedTradeRequest:
+          !hasActiveNegotiationForListing && !pendingTradeRequest && declinedRec
+            ? {
+                declinedAt: declinedRec.declinedAt,
+                declineReason: declinedRec.declineReason,
+              }
+            : null,
+        activePurchaseOrder: activePo?.poId
+          ? {
+              poId: activePo.poId,
+              poNumber: activePo.poNumber || activePo.poId,
+              status: activePo.status || "po_submitted",
+            }
+          : null,
+      };
+    } catch {
+      // Non-blocking fallback
+    }
   }
 
   if (listing.sellerHolderType !== "farmer") {
@@ -902,6 +954,7 @@ export async function getSellerInfoForListing(
         location,
         accessGrantedAt,
         unlockedViaPreviousSellerAccess,
+        negotiationState,
       };
     }
 
@@ -989,6 +1042,7 @@ export async function getSellerInfoForListing(
     location,
     accessGrantedAt,
     unlockedViaPreviousSellerAccess,
+    negotiationState,
   };
 }
 
@@ -1217,7 +1271,10 @@ export async function concludeNegotiationDeal(
     : doc(db, COLLECTIONS.SELLER_ACCESS_RECORDS, `SAR-${cleanListingId}-${buyerIdentifier}`);
   const accRef2: any = accessIdClean
     ? null
-    : doc(db, COLLECTIONS.SELLER_ACCESS_RECORDS, `acc_${cleanListingId}-${buyerIdentifier}`);
+    : doc(db, COLLECTIONS.SELLER_ACCESS_RECORDS, `acc_${cleanListingId}_${buyerIdentifier}`);
+  const accRef3: any = accessIdClean
+    ? null
+    : doc(db, COLLECTIONS.SELLER_ACCESS_RECORDS, `req_${cleanListingId}_${buyerIdentifier}`);
 
   return await runTransaction(db, async (tx) => {
     // 1. ALL READS MUST PRECEDE ALL WRITES
@@ -1235,6 +1292,7 @@ export async function concludeNegotiationDeal(
 
     const accSnap1 = await tx.get(accRef1);
     const accSnap2 = accRef2 ? await tx.get(accRef2) : null;
+    const accSnap3 = accRef3 ? await tx.get(accRef3) : null;
 
     // 2. VALIDATIONS
     const isOwner =
@@ -1302,6 +1360,9 @@ export async function concludeNegotiationDeal(
       }
       if (accSnap2 && accSnap2.exists()) {
         tx.update(accRef2, updatePayload);
+      }
+      if (accSnap3 && accSnap3.exists()) {
+        tx.update(accRef3, updatePayload);
       }
 
       return {
@@ -1428,6 +1489,9 @@ export async function concludeNegotiationDeal(
     }
     if (accSnap2 && accSnap2.exists()) {
       tx.update(accRef2, soldUpdatePayload);
+    }
+    if (accSnap3 && accSnap3.exists()) {
+      tx.update(accRef3, soldUpdatePayload);
     }
 
     const updatedListing: MarketplaceListing = {
@@ -1633,17 +1697,24 @@ export async function confirmTradeByBuyer(tradeId: string, buyerUid: string): Pr
         }));
       }
 
-      // Update access record if exists
+      // Update access records if they exist
       const accRef = doc(db, COLLECTIONS.SELLER_ACCESS_RECORDS, `acc_${trade.listingId}_${cleanBuyerUid}`);
-      const accSnap = await tx.get(accRef);
-      if (accSnap.exists()) {
-        tx.update(accRef, cleanData({
-          accessStatus: "deal_fell_through",
-          dealOutcome: "deal_fell_through",
-          concludedAt: now,
-          updatedAt: now,
-        }));
-      }
+      const sarRef = doc(db, COLLECTIONS.SELLER_ACCESS_RECORDS, `SAR-${trade.listingId}-${cleanBuyerUid}`);
+      const reqRef = doc(db, COLLECTIONS.SELLER_ACCESS_RECORDS, `req_${trade.listingId}_${cleanBuyerUid}`);
+      const [accSnap, sarSnap, reqSnap] = await Promise.all([
+        tx.get(accRef),
+        tx.get(sarRef),
+        tx.get(reqRef),
+      ]);
+      const fellThroughPayload = cleanData({
+        accessStatus: "deal_fell_through",
+        dealOutcome: "deal_fell_through",
+        concludedAt: now,
+        updatedAt: now,
+      });
+      if (accSnap.exists()) tx.update(accRef, fellThroughPayload);
+      if (sarSnap.exists()) tx.update(sarRef, fellThroughPayload);
+      if (reqSnap.exists()) tx.update(reqRef, fellThroughPayload);
 
       const updatedTrade: TradeRecord = {
         ...trade,
