@@ -230,8 +230,6 @@ function CooperativeDashboardContent() {
   const [farmLgaInput, setFarmLgaInput] = useState("Manyu");
   const [farmGeolocationInput, setFarmGeolocationInput] = useState("");
   const [farmSizeInput, setFarmSizeInput] = useState<number | "">(2.5);
-  const [farmVarietyInput, setFarmVarietyInput] = useState("Trinitario F1");
-  const [farmHarvestSeasonInput, setFarmHarvestSeasonInput] = useState("Main Crop Season 2026/2027");
   // Supply chain fields
   const [farmAggregatorInput, setFarmAggregatorInput] = useState("");
   const [farmMovementRouteInput, setFarmMovementRouteInput] = useState("");
@@ -1086,8 +1084,8 @@ function CooperativeDashboardContent() {
         geolocation: geoCoords,
         sizeHectares: parsedSize,
         geofenceAreaHa: farmGeofenceAreaHa || parsedSize,
-        cocoaVariety: farmVarietyInput || "Trinitario F1",
-        harvestSeason: farmHarvestSeasonInput || "Main Crop Season 2026/2027",
+        cocoaVariety: "Trinitario F1",
+        harvestSeason: "Main Crop Season 2026/2027",
         aggregatorCenter: farmAggregatorInput.trim() || `${coopOrgName} Central Depot`,
         batchMovementRoute:
           farmMovementRouteInput.trim() ||
@@ -2347,34 +2345,6 @@ function CooperativeDashboardContent() {
                         <option value="East Region">East Region (Bertoua, Batouri)</option>
                         <option value="Adamawa Corridor">Adamawa Corridor (Ngaoundal)</option>
                       </select>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block font-semibold text-[#10251d] mb-1">
-                        Cocoa Variety
-                      </label>
-                      <input
-                        type="text"
-                        value={farmVarietyInput}
-                        onChange={(e) => setFarmVarietyInput(e.target.value)}
-                        placeholder="e.g. Trinitario F1, Amelonado"
-                        className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] p-3 outline-none font-medium text-xs focus:border-[#2d6130]"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-[#10251d] mb-1">
-                        Harvest Season
-                      </label>
-                      <input
-                        type="text"
-                        value={farmHarvestSeasonInput}
-                        onChange={(e) => setFarmHarvestSeasonInput(e.target.value)}
-                        placeholder="e.g. Main Crop Season 2026/2027"
-                        className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] p-3 outline-none font-medium text-xs focus:border-[#2d6130]"
-                      />
                     </div>
                   </div>
 
