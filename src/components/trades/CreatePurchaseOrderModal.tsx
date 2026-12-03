@@ -18,8 +18,14 @@ import {
   MarketplaceListing,
   PurchaseOrder,
 } from "@/types/traceability";
-import { SignaturePadField, SignatureFieldState } from "./SignaturePadField";
+import {
+  SignaturePadField,
+  SignatureFieldState,
+  hasCapturedSignature,
+  resolveAndPersistSignature,
+} from "./SignaturePadField";
 import { downloadPurchaseOrderPdf } from "@/lib/tradePdfGenerator";
+import { useFirebase } from "@/context/FirebaseContext";
 
 interface CreatePurchaseOrderModalProps {
   listing: MarketplaceListing;
@@ -47,13 +53,17 @@ export function CreatePurchaseOrderModal({
   const [logoFile, setLogoFile] = useState<File | null>(null);
   const [logoPreviewUrl, setLogoPreviewUrl] = useState<string | null>(null);
 
+  const { userProfile, setSavedSignatureLocal } = useFirebase();
+
   // Buyer Signature
-  const [signature, setSignature] = useState<SignatureFieldState>({
-    signerName: defaultSignerName,
-    signerTitle: "",
+  const [signature, setSignature] = useState<SignatureFieldState>(() => ({
+    signerName: userProfile?.savedSignature?.signerName || defaultSignerName,
+    signerTitle: userProfile?.savedSignature?.signerTitle || "",
     signatureFile: null,
-    previewUrl: null,
-  });
+    previewUrl: userProfile?.savedSignature?.signatureUrl || null,
+    reusedSignatureUrl: userProfile?.savedSignature?.signatureUrl || null,
+    reusedSignaturePublicId: userProfile?.savedSignature?.signaturePublicId || null,
+  }));
 
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -139,8 +149,8 @@ export function CreatePurchaseOrderModal({
       setError("Authorized signer name is required.");
       return;
     }
-    if (!signature.signatureFile) {
-      setError("Please draw or upload your signature before generating the Purchase Order.");
+    if (!hasCapturedSignature(signature)) {
+      setError("Please draw, upload, or select your saved signature before generating the Purchase Order.");
       return;
     }
 
@@ -151,10 +161,10 @@ export function CreatePurchaseOrderModal({
         throw new Error("Please sign in to generate a Purchase Order.");
       }
 
-      // Upload logo (if provided) and signature in parallel
-      const [uploadedLogo, uploadedSignature] = await Promise.all([
+      // Upload logo (if provided) and resolve/persist signature in parallel
+      const [uploadedLogo, resolvedSigResult] = await Promise.all([
         logoFile ? uploadTradeAsset(logoFile, "logo", token) : Promise.resolve(null),
-        uploadTradeAsset(signature.signatureFile, "signature", token),
+        resolveAndPersistSignature(token, signature, (saved) => setSavedSignatureLocal(saved)),
       ]);
 
       const res = await fetch("/api/marketplace/purchase-orders", {
@@ -176,10 +186,10 @@ export function CreatePurchaseOrderModal({
             logoPublicId: uploadedLogo?.publicId,
           },
           buyerSignature: {
-            signerName: signature.signerName.trim(),
-            signerTitle: signature.signerTitle.trim() || undefined,
-            signatureImageUrl: uploadedSignature.secureUrl,
-            signaturePublicId: uploadedSignature.publicId,
+            signerName: resolvedSigResult.signature.signerName,
+            signerTitle: resolvedSigResult.signature.signerTitle,
+            signatureImageUrl: resolvedSigResult.signature.signatureImageUrl,
+            signaturePublicId: resolvedSigResult.signature.signaturePublicId,
           },
           notes: notes.trim() || undefined,
         }),

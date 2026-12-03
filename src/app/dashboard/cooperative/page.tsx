@@ -9,6 +9,12 @@ import { DashboardWorkflowNav } from "@/components/DashboardWorkflowNav";
 import { useFirebase, FarmRecord } from "@/context/FirebaseContext";
 import FarmCertificateModal from "@/components/FarmCertificateModal";
 import {
+  SignaturePadField,
+  SignatureFieldState,
+  hasCapturedSignature,
+  resolveAndPersistSignature,
+} from "@/components/trades/SignaturePadField";
+import {
   Store,
   Users,
   ShieldCheck,
@@ -125,7 +131,7 @@ export default function CooperativeDashboardPage() {
 }
 
 function CooperativeDashboardContent() {
-  const { user, userProfile, cooperativeProfile } = useFirebase();
+  const { user, userProfile, cooperativeProfile, setSavedSignatureLocal } = useFirebase();
 
   // Active Subsection Tab State
   const [activeTab, setActiveTab] = useState<"farms" | "farmers">("farms");
@@ -288,6 +294,14 @@ function CooperativeDashboardContent() {
   const [showCertModal, setShowCertModal] = useState(false);
   const [certFarmerIdInput, setCertFarmerIdInput] = useState("");
   const [certFarmIdInput, setCertFarmIdInput] = useState("");
+  const [certSig, setCertSig] = useState<SignatureFieldState>({
+    signerName: "",
+    signerTitle: "",
+    signatureFile: null,
+    previewUrl: null,
+    reusedSignatureUrl: null,
+    reusedSignaturePublicId: null,
+  });
   const [certSubmitting, setCertSubmitting] = useState(false);
 
   // Helper check: verify if cooperative can perform actions / view section for a member farmer
@@ -1278,9 +1292,30 @@ function CooperativeDashboardContent() {
       return;
     }
 
+    if (!certSig.signerName.trim()) {
+      setError("Please enter the authorized cooperative signatory name.");
+      return;
+    }
+
+    if (!hasCapturedSignature(certSig)) {
+      setError("Please draw, upload, or select your saved signature before submitting.");
+      return;
+    }
+
     setCertSubmitting(true);
     setError(null);
     try {
+      const token = await user?.getIdToken();
+      if (!token) {
+        throw new Error("Please sign in again before submitting.");
+      }
+
+      const { signature: resolvedSig } = await resolveAndPersistSignature(
+        token,
+        certSig,
+        (saved) => setSavedSignatureLocal(saved)
+      );
+
       const certId = `CERT-CM-${Date.now().toString().slice(-6)}`;
       await setDoc(doc(db, "certificates", certId), {
         certificateId: certId,
@@ -1290,6 +1325,7 @@ function CooperativeDashboardContent() {
         operatorRole: "cooperative",
         cooperativeOrgId: coopOrgId,
         cooperativeOrgName: coopOrgName,
+        applicantSignature: resolvedSig,
         status: "active",
         issuedAt: new Date().toISOString(),
         eudrDueDiligenceVerified: true,
@@ -3012,6 +3048,14 @@ function CooperativeDashboardContent() {
                 ✓ Compliance declaration verified under cooperative oversight ({coopOrgName}).
               </div>
 
+              <SignaturePadField
+                label="Authorized Cooperative Signature *"
+                value={certSig}
+                onChange={setCertSig}
+                signerNamePlaceholder="Cooperative representative full name"
+                signerTitlePlaceholder="e.g. Cooperative Director, Secretary (optional)"
+              />
+
               <div className="mt-5 flex items-center justify-end gap-3 pt-3 border-t border-[#edf1ea]">
                 <button
                   type="button"
@@ -3022,7 +3066,7 @@ function CooperativeDashboardContent() {
                 </button>
                 <button
                   type="submit"
-                  disabled={certSubmitting}
+                  disabled={certSubmitting || !hasCapturedSignature(certSig)}
                   className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[#0b3528] px-6 py-2.5 font-bold text-white shadow-sm hover:bg-[#144737] disabled:opacity-50 cursor-pointer"
                 >
                   {certSubmitting ? "Submitting..." : "Submit Application"}

@@ -22,7 +22,8 @@ import {
   getCooperativeActorInfo,
 } from "@/lib/serverCooperativeAuth";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
-import { CertificateApplication } from "@/types/traceability";
+import { CertificateApplication, SavedSignatureMetadata, TradePartySignature } from "@/types/traceability";
+import { validateTradePartySignatureInput } from "@/lib/signatureValidation";
 
 export async function POST(req: NextRequest) {
   // 1. Enforce Authentication Requirement
@@ -51,12 +52,36 @@ export async function POST(req: NextRequest) {
 
     const coopInfo = await getCooperativeActorInfo(user.userId);
 
+    let validatedSignature: TradePartySignature | undefined;
+    if (body.applicantSignature !== undefined && body.applicantSignature !== null) {
+      validatedSignature = validateTradePartySignatureInput(body.applicantSignature);
+    }
+
     // 3. Delegate to service
     const application = await createCertificateApplication({
       ...body,
       applicantId: resolvedApplicantId,
       ...(coopInfo.primaryOrgId ? { targetCooperativeOrgId: coopInfo.primaryOrgId } : {}),
+      ...(validatedSignature ? { applicantSignature: validatedSignature } : {}),
     });
+
+    // Persist reusable Cloudinary signature onto the authenticated user's profile
+    if (validatedSignature?.signatureImageUrl && validatedSignature?.signaturePublicId) {
+      const savedSignature: SavedSignatureMetadata = {
+        signatureUrl: validatedSignature.signatureImageUrl,
+        signaturePublicId: validatedSignature.signaturePublicId,
+        signerName: validatedSignature.signerName,
+        ...(validatedSignature.signerTitle ? { signerTitle: validatedSignature.signerTitle } : {}),
+        updatedAt: validatedSignature.signedAt || new Date().toISOString(),
+      };
+      await firebaseAdminDb.collection("users").doc(user.userId).set(
+        {
+          savedSignature,
+          updatedAt: savedSignature.updatedAt,
+        },
+        { merge: true }
+      );
+    }
 
     return NextResponse.json({
       success: true,

@@ -35,7 +35,13 @@ import {
   downloadPaymentReceiptPdf,
   downloadPurchaseOrderPdf,
 } from "@/lib/tradePdfGenerator";
-import { SignatureFieldState, SignaturePadField } from "./SignaturePadField";
+import {
+  SignatureFieldState,
+  SignaturePadField,
+  hasCapturedSignature,
+  resolveAndPersistSignature,
+} from "./SignaturePadField";
+import { useFirebase } from "@/context/FirebaseContext";
 
 interface PurchaseOrderPipelineViewProps {
   orders: PurchaseOrderBundle[];
@@ -117,14 +123,18 @@ export function PurchaseOrderPipelineView({
     text: string;
   } | null>(null);
 
+  const { userProfile, setSavedSignatureLocal } = useFirebase();
+
   // Modal 1: Seller Signs & Confirms PO
   const [sellerConfirmBundle, setSellerConfirmBundle] = useState<PurchaseOrderBundle | null>(null);
-  const [sellerSig, setSellerSig] = useState<SignatureFieldState>({
-    signerName: currentUserName,
-    signerTitle: "",
+  const [sellerSig, setSellerSig] = useState<SignatureFieldState>(() => ({
+    signerName: userProfile?.savedSignature?.signerName || currentUserName,
+    signerTitle: userProfile?.savedSignature?.signerTitle || "",
     signatureFile: null,
-    previewUrl: null,
-  });
+    previewUrl: userProfile?.savedSignature?.signatureUrl || null,
+    reusedSignatureUrl: userProfile?.savedSignature?.signatureUrl || null,
+    reusedSignaturePublicId: userProfile?.savedSignature?.signaturePublicId || null,
+  }));
   const [sellerBankInstructions, setSellerBankInstructions] = useState("");
   const [sellerNotes, setSellerNotes] = useState("");
   const [modalSubmitting, setModalSubmitting] = useState(false);
@@ -224,8 +234,8 @@ export function PurchaseOrderPipelineView({
       setModalError("Please enter your authorized signer name.");
       return;
     }
-    if (!sellerSig.signatureFile) {
-      setModalError("Please draw or upload your signature before confirming.");
+    if (!hasCapturedSignature(sellerSig)) {
+      setModalError("Please draw, upload, or select your saved signature before confirming.");
       return;
     }
 
@@ -234,7 +244,11 @@ export function PurchaseOrderPipelineView({
       const token = await getAuthToken();
       if (!token) throw new Error("Authentication required.");
 
-      const uploadedSig = await uploadTradeFile(sellerSig.signatureFile, "signature", token);
+      const { signature: resolvedSig, savedSignature } = await resolveAndPersistSignature(
+        token,
+        sellerSig,
+        (saved) => setSavedSignatureLocal(saved)
+      );
 
       const res = await fetch(
         `/api/marketplace/purchase-orders/${sellerConfirmBundle.purchaseOrder.poId}/confirm`,
@@ -246,10 +260,10 @@ export function PurchaseOrderPipelineView({
           },
           body: JSON.stringify({
             sellerSignature: {
-              signerName: sellerSig.signerName.trim(),
-              signerTitle: sellerSig.signerTitle.trim() || undefined,
-              signatureImageUrl: uploadedSig.secureUrl,
-              signaturePublicId: uploadedSig.publicId,
+              signerName: resolvedSig.signerName,
+              signerTitle: resolvedSig.signerTitle,
+              signatureImageUrl: resolvedSig.signatureImageUrl,
+              signaturePublicId: resolvedSig.signaturePublicId,
             },
             sellerBankInstructions: sellerBankInstructions.trim() || undefined,
             sellerNotes: sellerNotes.trim() || undefined,
@@ -262,7 +276,16 @@ export function PurchaseOrderPipelineView({
         throw new Error(data?.error || "Failed to confirm Purchase Order.");
       }
 
+      const activeSaved = savedSignature || userProfile?.savedSignature || null;
       setSellerConfirmBundle(null);
+      setSellerSig({
+        signerName: activeSaved?.signerName || currentUserName,
+        signerTitle: activeSaved?.signerTitle || "",
+        signatureFile: null,
+        previewUrl: activeSaved?.signatureUrl || null,
+        reusedSignatureUrl: activeSaved?.signatureUrl || null,
+        reusedSignaturePublicId: activeSaved?.signaturePublicId || null,
+      });
       setSellerBankInstructions("");
       setSellerNotes("");
       setBannerMessage({
@@ -984,11 +1007,14 @@ export function PurchaseOrderPipelineView({
                         type="button"
                         onClick={() => {
                           setModalError(null);
+                          const saved = userProfile?.savedSignature;
                           setSellerSig({
-                            signerName: currentUserName || po.sellerContactName || "",
-                            signerTitle: "",
+                            signerName: saved?.signerName || currentUserName || po.sellerContactName || "",
+                            signerTitle: saved?.signerTitle || "",
                             signatureFile: null,
-                            previewUrl: null,
+                            previewUrl: saved?.signatureUrl || null,
+                            reusedSignatureUrl: saved?.signatureUrl || null,
+                            reusedSignaturePublicId: saved?.signaturePublicId || null,
                           });
                           setSellerConfirmBundle(bundle);
                         }}

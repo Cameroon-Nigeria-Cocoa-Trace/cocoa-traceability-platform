@@ -166,6 +166,7 @@ export interface CertificateApplication {
   reviewedAt?: string;
   targetCooperativeOrgId?: string; // Optional target cooperative for automatic transfer upon issuance
   targetCooperativeName?: string;
+  applicantSignature?: TradePartySignature;
   createdAt: string; // ISO 8601 Timestamp
   updatedAt: string; // ISO 8601 Timestamp
 }
@@ -1022,6 +1023,14 @@ export interface TradePartySignature {
   signatureImageUrl?: string;
   signaturePublicId?: string;
   signedAt: string;
+}
+
+export interface SavedSignatureMetadata {
+  signatureUrl: string;
+  signaturePublicId: string;
+  signerName?: string;
+  signerTitle?: string;
+  updatedAt: string;
 }
 
 export interface OffPlatformReceiptRecord {

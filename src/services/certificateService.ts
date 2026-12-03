@@ -39,6 +39,7 @@ import {
   Harvest,
   CloudinaryImageReference,
   CertificateHolding,
+  TradePartySignature,
 } from "@/types/traceability";
 import { resolveAuthenticatedUserUid, getProductionRecord } from "./productionService";
 import { getHarvestRecord } from "./harvestService";
@@ -88,6 +89,7 @@ export interface CreateCertificateApplicationInput {
   requestedQuantityKg: number;
   targetCooperativeOrgId?: string;
   targetCooperativeName?: string;
+  applicantSignature?: TradePartySignature;
 }
 
 export interface IssueCertificateInput {
@@ -277,6 +279,7 @@ export async function createCertificateApplication(
     updatedAt: now,
     ...(input.targetCooperativeOrgId ? { targetCooperativeOrgId: input.targetCooperativeOrgId } : {}),
     ...(input.targetCooperativeName ? { targetCooperativeName: input.targetCooperativeName } : {}),
+    ...(input.applicantSignature ? { applicantSignature: input.applicantSignature } : {}),
   };
 
   const appDocRef = doc(db, COLLECTIONS.CERTIFICATE_APPLICATIONS, applicationId);

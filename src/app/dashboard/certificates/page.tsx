@@ -1,7 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
-import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import Link from "next/link";
 import { Navbar } from "@/components/Navbar";
 import { DashboardWorkflowNav } from "@/components/DashboardWorkflowNav";
@@ -14,6 +14,12 @@ import {
 } from "@/types/traceability";
 import { FarmerCooperativeAssociation } from "@/types/cooperative";
 import { PublicCertificateLineage, PublicTraceCertificate } from "@/services/certificateService";
+import {
+  SignaturePadField,
+  SignatureFieldState,
+  hasCapturedSignature,
+  resolveAndPersistSignature,
+} from "@/components/trades/SignaturePadField";
 import {
   BadgeCheck,
   Plus,
@@ -29,114 +35,8 @@ import {
   ChevronRight,
 } from "lucide-react";
 
-function SignatureCanvas({ onSign }: { onSign: (dataUrl: string) => void }) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [isDrawing, setIsDrawing] = useState(false);
-  const [hasSigned, setHasSigned] = useState(false);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.strokeStyle = "#0b3528";
-    ctx.lineWidth = 2.5;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-  }, []);
-
-  const getCoordinates = (e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
-    const clientX = "touches" in e ? e.touches[0].clientX : e.clientX;
-    const clientY = "touches" in e ? e.touches[0].clientY : e.clientY;
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    return {
-      x: (clientX - rect.left) * scaleX,
-      y: (clientY - rect.top) * scaleY,
-    };
-  };
-
-  const startDrawing = (e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>) => {
-    setIsDrawing(true);
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const { x, y } = getCoordinates(e);
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-  };
-
-  const draw = (e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>) => {
-    if (!isDrawing) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const { x, y } = getCoordinates(e);
-    ctx.lineTo(x, y);
-    ctx.stroke();
-    setHasSigned(true);
-    onSign(canvas.toDataURL());
-  };
-
-  const stopDrawing = () => {
-    setIsDrawing(false);
-  };
-
-  const clearCanvas = () => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    setHasSigned(false);
-    onSign("");
-  };
-
-  return (
-    <div className="space-y-1.5">
-      <div className="relative rounded-2xl border border-[#dfe7d8] bg-white overflow-hidden shadow-2xs">
-        <canvas
-          ref={canvasRef}
-          width={500}
-          height={110}
-          onMouseDown={startDrawing}
-          onMouseMove={draw}
-          onMouseUp={stopDrawing}
-          onMouseLeave={stopDrawing}
-          onTouchStart={startDrawing}
-          onTouchMove={draw}
-          onTouchEnd={stopDrawing}
-          className="w-full h-[100px] cursor-crosshair touch-none select-none bg-white"
-        />
-        {!hasSigned && (
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none text-xs text-[#8e9d92] italic">
-            Draw signature here...
-          </div>
-        )}
-      </div>
-      <div className="flex justify-between items-center text-[11px]">
-        <span className={hasSigned ? "text-[#2d6130] font-semibold" : "text-[#6f7e73]"}>
-          {hasSigned ? "✓ Signature captured" : "Draw your signature above using mouse or touch"}
-        </span>
-        <button
-          type="button"
-          onClick={clearCanvas}
-          className="text-red-600 font-bold hover:underline cursor-pointer"
-        >
-          Clear Signature
-        </button>
-      </div>
-    </div>
-  );
-}
-
 export default function OriginCertificatesPage() {
-  const { user, farms, isCooperative, userRole, userProfile } = useFirebase();
+  const { user, farms, isCooperative, userRole, userProfile, cooperativeProfile, setSavedSignatureLocal } = useFirebase();
 
   const apiClient = useMemo(() => {
     return createCocoaApiClient(async () => {
@@ -236,7 +136,14 @@ export default function OriginCertificatesPage() {
   const [associatedCooperatives, setAssociatedCooperatives] = useState<FarmerCooperativeAssociation[]>([]);
   const [selectedTargetCoopId, setSelectedTargetCoopId] = useState("");
   const [declarationAgreed, setDeclarationAgreed] = useState(false);
-  const [signatureDataUrl, setSignatureDataUrl] = useState("");
+  const [signatureState, setSignatureState] = useState<SignatureFieldState>({
+    signerName: "",
+    signerTitle: "",
+    signatureFile: null,
+    previewUrl: null,
+    reusedSignatureUrl: null,
+    reusedSignaturePublicId: null,
+  });
   const [submittingApp, setSubmittingApp] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
@@ -368,6 +275,26 @@ export default function OriginCertificatesPage() {
     }
   };
 
+  const openApplyModal = useCallback(() => {
+    const saved = userProfile?.savedSignature;
+    setFormError(null);
+    setFormSuccess(null);
+    setDeclarationAgreed(false);
+    setSignatureState({
+      signerName: saved?.signerName || user?.displayName || "",
+      signerTitle: saved?.signerTitle || (isCooperativeAccount ? "Cooperative Authorized Signatory" : ""),
+      signatureFile: null,
+      previewUrl: saved?.signatureUrl || null,
+      reusedSignatureUrl: saved?.signatureUrl || null,
+      reusedSignaturePublicId: saved?.signaturePublicId || null,
+    });
+    if (isCooperativeAccount && !selectedTargetCoopId) {
+      const ownOrgId = cooperativeProfile?.cooperativeOrgId || userProfile?.cooperativeOrgId || "";
+      if (ownOrgId) setSelectedTargetCoopId(ownOrgId);
+    }
+    setShowApplyModal(true);
+  }, [userProfile, user, isCooperativeAccount, cooperativeProfile, selectedTargetCoopId]);
+
   // Submit Certificate Application
   const handleApply = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -381,14 +308,21 @@ export default function OriginCertificatesPage() {
       return;
     }
 
-    if (!signatureDataUrl) {
-      setFormError("Please provide your signature in the signature canvas.");
+    if (!signatureState.signerName.trim()) {
+      setFormError("Please enter the authorized signer name.");
+      return;
+    }
+
+    if (!hasCapturedSignature(signatureState)) {
+      setFormError("Please draw, upload, or select your saved signature before submitting.");
       return;
     }
 
     const effectiveApplicantType = isCooperativeAccount ? "cooperative" : formApplicantType;
+    const ownCoopOrgId = cooperativeProfile?.cooperativeOrgId || userProfile?.cooperativeOrgId || "";
+    const ownCoopOrgName = cooperativeProfile?.cooperativeOrgName || userProfile?.cooperativeOrgName || "";
 
-    if (effectiveApplicantType === "cooperative") {
+    if (effectiveApplicantType === "cooperative" && !isCooperativeAccount) {
       if (associatedCooperatives.length === 0) {
         setFormError("You have no associated cooperatives. Please search and associate with your cooperative in the Cooperative Hub first.");
         return;
@@ -416,13 +350,35 @@ export default function OriginCertificatesPage() {
     setFormSuccess(null);
 
     try {
-      const selectedCoop = associatedCooperatives.find((c) => c.cooperativeOrgId === selectedTargetCoopId);
+      const token = await user?.getIdToken();
+      if (!token) {
+        throw new Error("Please sign in again before submitting.");
+      }
+
+      // Upload new signature to Cloudinary and save to user profile (or reuse existing Cloudinary signature)
+      const { signature: resolvedSignature } = await resolveAndPersistSignature(
+        token,
+        signatureState,
+        (saved) => setSavedSignatureLocal(saved)
+      );
+
+      const resolvedTargetCoopId =
+        effectiveApplicantType === "cooperative"
+          ? selectedTargetCoopId || ownCoopOrgId || undefined
+          : undefined;
+      const selectedCoop = associatedCooperatives.find((c) => c.cooperativeOrgId === resolvedTargetCoopId);
+      const resolvedTargetCoopName =
+        effectiveApplicantType === "cooperative"
+          ? selectedCoop?.cooperativeOrgName || ownCoopOrgName || undefined
+          : undefined;
+
       const payload = {
         lotId: formLotId,
         requestedQuantityKg: totalLotKg,
         applicantType: effectiveApplicantType,
-        targetCooperativeOrgId: effectiveApplicantType === "cooperative" ? selectedTargetCoopId : undefined,
-        targetCooperativeName: effectiveApplicantType === "cooperative" ? selectedCoop?.cooperativeOrgName : undefined,
+        targetCooperativeOrgId: resolvedTargetCoopId,
+        targetCooperativeName: resolvedTargetCoopName,
+        applicantSignature: resolvedSignature,
       };
 
       const res = await apiClient.post<{
@@ -431,7 +387,7 @@ export default function OriginCertificatesPage() {
       }>("/api/certificate-applications", payload);
 
       if (res && res.success) {
-        setFormSuccess(`Application ${res.application.applicationNumber} submitted successfully!`);
+        setFormSuccess(`Application ${res.application.applicationNumber} submitted! Your signature is saved to Cloudinary for reuse.`);
         setFormLotId("");
         await loadApplications();
         setTimeout(() => {
@@ -442,6 +398,8 @@ export default function OriginCertificatesPage() {
       }
     } catch (err: unknown) {
       if (err instanceof CocoaApiError) {
+        setFormError(err.message);
+      } else if (err instanceof Error) {
         setFormError(err.message);
       } else {
         setFormError("Failed to submit certificate application.");
@@ -508,11 +466,7 @@ export default function OriginCertificatesPage() {
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
-              onClick={() => {
-                setShowApplyModal(true);
-                setFormError(null);
-                setFormSuccess(null);
-              }}
+              onClick={openApplyModal}
               className="inline-flex items-center gap-2 rounded-full bg-[#0b3528] px-5 py-3 text-xs font-bold text-white shadow-sm transition hover:bg-[#07241b] cursor-pointer"
             >
               <Plus size={16} /> Apply for Trace Certificate
@@ -636,7 +590,7 @@ export default function OriginCertificatesPage() {
                 <div className="mt-4 flex justify-center gap-3">
                   <button
                     type="button"
-                    onClick={() => setShowApplyModal(true)}
+                    onClick={openApplyModal}
                     className="inline-flex items-center gap-1.5 rounded-full bg-[#0b3528] px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#07241b] cursor-pointer"
                   >
                     <Plus size={14} /> Apply for Trace Certificate
@@ -784,7 +738,7 @@ export default function OriginCertificatesPage() {
                     </p>
                     <button
                       type="button"
-                      onClick={() => setShowApplyModal(true)}
+                      onClick={openApplyModal}
                       className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[#0b3528] px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#07241b] cursor-pointer"
                     >
                       <Plus size={14} /> Submit Application
@@ -992,29 +946,43 @@ export default function OriginCertificatesPage() {
                 {(isCooperativeAccount || formApplicantType === "cooperative") && (
                   <div>
                     <label className="block text-xs font-bold text-[#6f7e73] uppercase mb-1">
-                      Select Associated Cooperative for Automatic Transfer <span className="text-red-500">*</span>
+                      {isCooperativeAccount
+                        ? "Target Cooperative Organization"
+                        : "Select Associated Cooperative for Automatic Transfer"}{" "}
+                      {!isCooperativeAccount && <span className="text-red-500">*</span>}
                     </label>
-                    <select
-                      value={selectedTargetCoopId}
-                      onChange={(e) => setSelectedTargetCoopId(e.target.value)}
-                      required
-                      className="w-full rounded-xl border border-[#dfe7d8] bg-[#fafcf9] px-3 py-2 text-xs font-medium text-[#10251d] outline-none focus:border-[#2d6130] cursor-pointer"
-                    >
-                      <option value="">-- Select associated cooperative --</option>
-                      {associatedCooperatives.map((c) => (
-                        <option key={c.cooperativeOrgId} value={c.cooperativeOrgId}>
-                          {c.cooperativeOrgName} ({c.cooperativeEmail})
-                        </option>
-                      ))}
-                    </select>
-                    {associatedCooperatives.length === 0 && (
-                      <p className="mt-1 text-[11px] text-amber-700">
-                        You have no associated cooperatives yet. Visit the{" "}
-                        <Link href="/dashboard/cooperative" className="underline font-bold text-[#2d6130]">
-                          Cooperative Hub
-                        </Link>{" "}
-                        to search and associate with your cooperative.
-                      </p>
+                    {isCooperativeAccount && associatedCooperatives.length === 0 ? (
+                      <div className="rounded-xl border border-[#c4ebb0] bg-[#eefae6] px-3 py-2 text-xs font-semibold text-[#0c392b]">
+                        {cooperativeProfile?.cooperativeOrgName ||
+                          userProfile?.cooperativeOrgName ||
+                          "Your Cooperative Organization"}{" "}
+                        (Auto-assigned)
+                      </div>
+                    ) : (
+                      <>
+                        <select
+                          value={selectedTargetCoopId}
+                          onChange={(e) => setSelectedTargetCoopId(e.target.value)}
+                          required={!isCooperativeAccount}
+                          className="w-full rounded-xl border border-[#dfe7d8] bg-[#fafcf9] px-3 py-2 text-xs font-medium text-[#10251d] outline-none focus:border-[#2d6130] cursor-pointer"
+                        >
+                          <option value="">-- Select associated cooperative --</option>
+                          {associatedCooperatives.map((c) => (
+                            <option key={c.cooperativeOrgId} value={c.cooperativeOrgId}>
+                              {c.cooperativeOrgName} ({c.cooperativeEmail})
+                            </option>
+                          ))}
+                        </select>
+                        {!isCooperativeAccount && associatedCooperatives.length === 0 && (
+                          <p className="mt-1 text-[11px] text-amber-700">
+                            You have no associated cooperatives yet. Visit the{" "}
+                            <Link href="/dashboard/cooperative" className="underline font-bold text-[#2d6130]">
+                              Cooperative Hub
+                            </Link>{" "}
+                            to search and associate with your cooperative.
+                          </p>
+                        )}
+                      </>
                     )}
                   </div>
                 )}
@@ -1066,12 +1034,16 @@ export default function OriginCertificatesPage() {
                     </div>
                   )}
 
-                  {/* Drawable Signature Field */}
+                  {/* Signature Field (Cloudinary Saved & Reusable) */}
                   <div className="pt-2 border-t border-[#edf1ea]">
-                    <label className="block text-[11px] font-bold text-[#10251d] uppercase mb-1">
-                      Signature <span className="text-red-500">*</span>
-                    </label>
-                    <SignatureCanvas onSign={(url) => setSignatureDataUrl(url)} />
+                    <SignaturePadField
+                      label="Authorized Declaration Signature *"
+                      value={signatureState}
+                      onChange={setSignatureState}
+                      signerNamePlaceholder="Full name of farmer or cooperative signatory"
+                      signerTitlePlaceholder="e.g. Farm Owner, Cooperative Representative (optional)"
+                      helperNote="Your signature is saved securely to Cloudinary and automatically available across future applications and trade orders."
+                    />
                   </div>
 
                   {/* Agree Checkbox */}
@@ -1111,7 +1083,7 @@ export default function OriginCertificatesPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={submittingApp || !declarationAgreed || !signatureDataUrl}
+                  disabled={submittingApp || !declarationAgreed || !hasCapturedSignature(signatureState)}
                   className="rounded-full bg-[#0b3528] px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#07241b] disabled:opacity-50 transition cursor-pointer"
                 >
                   {submittingApp ? "Submitting..." : "Submit Application"}

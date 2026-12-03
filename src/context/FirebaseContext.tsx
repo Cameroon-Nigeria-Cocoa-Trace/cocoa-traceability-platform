@@ -17,6 +17,7 @@ import {
   limit,
 } from "firebase/firestore";
 import { CooperativeProfile } from "@/types/cooperative";
+import { SavedSignatureMetadata } from "@/types/traceability";
 import {
   auth,
   db,
@@ -99,6 +100,7 @@ export interface UserProfileData {
   facilityId?: string;
   facilityName?: string;
   organizationId?: string;
+  savedSignature?: SavedSignatureMetadata | null;
 }
 
 interface FirebaseContextType {
@@ -114,6 +116,7 @@ interface FirebaseContextType {
   userProfile: UserProfileData | null;
   cooperativeProfile: CooperativeProfile | null;
   setUserRole: (role: "farmer" | "cooperative" | "agent" | "warehouse" | "admin") => void;
+  setSavedSignatureLocal: (sig: SavedSignatureMetadata | null) => void;
   refreshUserProfile: () => Promise<void>;
   login: () => Promise<void>;
   loginWithGoogle: () => Promise<void>;
@@ -143,6 +146,7 @@ const FirebaseContext = createContext<FirebaseContextType>({
   userProfile: null,
   cooperativeProfile: null,
   setUserRole: () => {},
+  setSavedSignatureLocal: () => {},
   refreshUserProfile: async () => {},
   login: async () => {},
   loginWithGoogle: async () => {},
@@ -203,6 +207,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         accountType: newRole,
       }).catch(() => {});
     }
+  }, []);
+
+  const setSavedSignatureLocal = useCallback((sig: SavedSignatureMetadata | null) => {
+    setUserProfile((prev) => (prev ? { ...prev, savedSignature: sig } : prev));
   }, []);
 
   const syncUserProfileFromFirestore = useCallback(async (currentUser: User | null) => {
@@ -458,6 +466,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
           facilityId: existingData.facilityId || (warehouseFacData?.id as string | undefined),
           facilityName: existingData.facilityName || (warehouseFacData?.name as string | undefined),
           organizationId: existingData.organizationId || (warehouseFacData?.organizationId as string | undefined),
+          savedSignature: (existingData.savedSignature as SavedSignatureMetadata | undefined) || null,
         });
       } else {
         // No users/{uid} document exists yet.
@@ -1169,6 +1178,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         userProfile,
         cooperativeProfile,
         setUserRole,
+        setSavedSignatureLocal,
         refreshUserProfile,
         login,
         loginWithGoogle,

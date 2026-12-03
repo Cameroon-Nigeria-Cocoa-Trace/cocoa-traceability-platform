@@ -18,6 +18,7 @@ export const CLOUDINARY_FOLDERS = {
   COCOA_LOTS: "cocoa-traceability/lots",
   FARMS: "cocoa-traceability/farms",
   DOCUMENTS: "cocoa-traceability/documents",
+  SIGNATURES: "cocoa-traceability/signatures",
 } as const;
 
 // 10 MB maximum file size for agricultural inspection photos

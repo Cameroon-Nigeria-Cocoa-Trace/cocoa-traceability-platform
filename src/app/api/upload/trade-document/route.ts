@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   uploadTradeDocumentAsset,
+  CLOUDINARY_FOLDERS,
   MAX_IMAGE_SIZE_BYTES,
   ALLOWED_TRADE_DOCUMENT_MIME_TYPES,
   ALLOWED_IMAGE_MIME_TYPES,
@@ -80,6 +81,7 @@ export async function POST(req: NextRequest) {
     const asset = await uploadTradeDocumentAsset(buffer, {
       filename: uploadedFile.name,
       mimeType,
+      folder: kind === "signature" ? CLOUDINARY_FOLDERS.SIGNATURES : CLOUDINARY_FOLDERS.DOCUMENTS,
       uploaderId: user.userId,
       tags: ["trade-document", kind],
     });
