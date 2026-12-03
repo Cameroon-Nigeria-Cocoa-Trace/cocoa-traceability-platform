@@ -6,6 +6,7 @@ import dynamic from "next/dynamic";
 import { useSearchParams, useRouter } from "next/navigation";
 import { Navbar } from "@/components/Navbar";
 import { useFirebase, FarmRecord } from "@/context/FirebaseContext";
+import { auth } from "@/lib/firebase";
 import FarmCertificateModal from "@/components/FarmCertificateModal";
 import {
   MapPin,
@@ -20,9 +21,6 @@ import {
   FileCheck2,
   ChevronRight,
   ChevronLeft,
-  User,
-  Mail,
-  Lock,
   Compass,
 } from "lucide-react";
 
@@ -89,42 +87,38 @@ function SignupContent() {
 
   const {
     user,
+    needsOnboarding,
     loginWithGoogle,
     loginWithEmail,
-    signUpWithEmail,
     logout,
     registerFarm,
     updateFarm,
   } = useFirebase();
 
-  // Page View Mode: "farm" (Farm Registration) | "account" (User Account Creation)
+  // Page View Mode: "farm" (Farm Registration) | "account" (User Account Connection)
   const [signupView, setSignupView] = useState<"farm" | "account">(initialView);
 
   // Auth modal for saving farm when unauthenticated
   const [showAuthModal, setShowAuthModal] = useState(false);
-  const [authModalMode, setAuthModalMode] = useState<"signup" | "signin">("signup");
+  const [showExistingEmailLogin, setShowExistingEmailLogin] = useState(false);
   const [authModalEmail, setAuthModalEmail] = useState("");
   const [authModalPassword, setAuthModalPassword] = useState("");
-  const [authModalName, setAuthModalName] = useState("");
   const [authModalLoading, setAuthModalLoading] = useState(false);
   const [authModalError, setAuthModalError] = useState<string | null>(null);
 
-  // Dedicated Account Sign Up states
-  const [accountName, setAccountName] = useState("");
-  const [accountEmail, setAccountEmail] = useState("");
-  const [accountPassword, setAccountPassword] = useState("");
-  const [accountConfirmPassword, setAccountConfirmPassword] = useState("");
+  // Google account connection state on view=account
   const [accountLoading, setAccountLoading] = useState(false);
   const [accountError, setAccountError] = useState<string | null>(null);
-  const [accountSuccess, setAccountSuccess] = useState<string | null>(null);
 
   // Active form tab
   const [activeTab, setActiveTab] = useState<string>("farmer");
 
   // Section 1: Farmer & Cooperative Details
-  const [farmerName, setFarmerName] = useState("");
+  const [farmerNameInput, setFarmerName] = useState<string | null>(null);
+  const farmerName = farmerNameInput ?? (user?.displayName || "");
   const [farmerPhone, setFarmerPhone] = useState("");
-  const [farmerEmail, setFarmerEmail] = useState("");
+  const [farmerEmailInput, setFarmerEmail] = useState<string | null>(null);
+  const farmerEmail = farmerEmailInput ?? (user?.email || "");
   const [cooperative, setCooperative] = useState("");
 
   // Section 2: Farm Identity & Location
@@ -187,10 +181,11 @@ function SignupContent() {
     try {
       setSubmitting(true);
       setError(null);
+      const currentAuthUser = user || auth.currentUser;
       const registered = await registerFarm({
-        farmerName: farmerName.trim() || user?.displayName || "Registered Farmer",
+        farmerName: farmerName.trim() || currentAuthUser?.displayName || "Registered Farmer",
         farmerPhone: farmerPhone.trim(),
-        farmerEmail: farmerEmail.trim() || user?.email || "",
+        farmerEmail: farmerEmail.trim() || currentAuthUser?.email || "",
         farmName: farmName.trim(),
         region: stateRegion.trim(),
         village: village.trim(),
@@ -238,7 +233,6 @@ function SignupContent() {
     if (!user) {
       // Pop up smooth auth modal prefilled with farmer email
       setAuthModalEmail(farmerEmail.trim());
-      setAuthModalName(farmerName.trim());
       setShowAuthModal(true);
       return;
     }
@@ -246,55 +240,7 @@ function SignupContent() {
     await executeFarmRegistration();
   };
 
-  // Dedicated Account Creation
-  const handleCreateAccount = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAccountError(null);
-    setAccountSuccess(null);
-
-    const cleanEmail = accountEmail.trim();
-    if (!cleanEmail || !accountPassword) {
-      setAccountError("Please fill in both email and password.");
-      return;
-    }
-
-    if (accountPassword.length < 6) {
-      setAccountError("Password must be at least 6 characters.");
-      return;
-    }
-
-    if (accountPassword !== accountConfirmPassword) {
-      setAccountError("Passwords do not match.");
-      return;
-    }
-
-    try {
-      setAccountLoading(true);
-      await signUpWithEmail(cleanEmail, accountPassword, accountName.trim() || undefined);
-      setAccountSuccess("Account created successfully! You are now signed in.");
-      if (accountName.trim()) setFarmerName(accountName.trim());
-      if (cleanEmail) setFarmerEmail(cleanEmail);
-      setTimeout(() => {
-        setSignupView("farm");
-      }, 1200);
-    } catch (err: unknown) {
-      console.error(err);
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("auth/operation-not-allowed") || msg.includes("OPERATION_NOT_ALLOWED")) {
-        setAccountError("Email/Password provider is disabled in Firebase console. Enable it in Firebase Console → Authentication → Sign-in method, or use Google.");
-      } else if (msg.includes("auth/argument-error")) {
-        setAccountError("Please check that email and password fields are filled out properly.");
-      } else if (msg.includes("auth/email-already-in-use")) {
-        setAccountError("This email address is already registered. Please sign in instead.");
-      } else {
-        setAccountError(err instanceof Error ? err.message : "Failed to create account.");
-      }
-    } finally {
-      setAccountLoading(false);
-    }
-  };
-
-  // Auth modal completion
+  // Auth modal existing-account sign-in completion
   const handleAuthModalSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthModalError(null);
@@ -307,17 +253,8 @@ function SignupContent() {
 
     try {
       setAuthModalLoading(true);
-      if (authModalMode === "signup") {
-        if (cleanPass.length < 6) {
-          setAuthModalError("Password must be at least 6 characters.");
-          return;
-        }
-        await signUpWithEmail(cleanEmail, cleanPass, authModalName.trim() || farmerName.trim() || undefined);
-      } else {
-        await loginWithEmail(cleanEmail, cleanPass);
-      }
+      await loginWithEmail(cleanEmail, cleanPass);
       setShowAuthModal(false);
-      // Proceed with registration
       setTimeout(() => {
         executeFarmRegistration();
       }, 300);
@@ -388,23 +325,23 @@ function SignupContent() {
               </span>
             </div>
             <h1 className="mt-1 text-2xl font-semibold tracking-tight text-[#10251d] sm:text-3xl">
-              {signupView === "farm" ? "Farm Plot Onboarding" : "Create Producer Account"}
+              {signupView === "farm" ? "Farm Plot Onboarding" : "Connect Producer Account"}
             </h1>
           </div>
         </div>
 
-        {/* View A: Account Creation Form */}
+        {/* View A: Google Account Connection */}
         {signupView === "account" ? (
           <div className="mx-auto max-w-lg">
             <div className="rounded-[32px] border border-[#dfe7d8] bg-white p-7 shadow-sm sm:p-9">
               <span className="text-xs font-bold uppercase tracking-[0.2em] text-[#2d6130]">
-                New Producer Registration
+                Producer Onboarding
               </span>
               <h2 className="mt-2 text-2xl font-semibold text-[#10251d]">
-                Sign Up for CocoaTrace
+                Continue to CocoaTrace
               </h2>
               <p className="mt-1 text-xs text-[#57655d]">
-                Create your account with email or Google to register and manage certified cocoa plots.
+                Connect with Google to register and manage certified cocoa plots.
               </p>
 
               {accountError && (
@@ -414,16 +351,9 @@ function SignupContent() {
                 </div>
               )}
 
-              {accountSuccess && (
-                <div className="mt-4 flex items-center gap-2 rounded-2xl bg-[#edf7e8] p-3.5 text-xs text-[#1a4936]">
-                  <CheckCircle2 size={16} className="shrink-0 text-[#2a7a33]" />
-                  <span>{accountSuccess}</span>
-                </div>
-              )}
-
               {user ? (
                 <div className="mt-6 rounded-2xl bg-[#edf7e8] p-5 text-xs text-[#1a4936]">
-                  <p className="font-semibold text-sm">Already Signed In</p>
+                  <p className="font-semibold text-sm">Account Connected</p>
                   <p className="mt-1">
                     Connected as: <strong>{user.displayName || user.email}</strong>
                   </p>
@@ -442,7 +372,7 @@ function SignupContent() {
                       }}
                       className="inline-flex items-center gap-1.5 rounded-full border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer"
                     >
-                      Sign Out & Register New Account
+                      Switch Account
                     </button>
                   </div>
                 </div>
@@ -453,6 +383,7 @@ function SignupContent() {
                     type="button"
                     onClick={async () => {
                       try {
+                        setAccountError(null);
                         setAccountLoading(true);
                         await loginWithGoogle();
                         setSignupView("farm");
@@ -483,98 +414,12 @@ function SignupContent() {
                         d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
                       />
                     </svg>
-                    Continue with Google
+                    {accountLoading ? "Connecting Google..." : "Continue with Google"}
                   </button>
 
-                  <div className="relative my-3 flex items-center justify-center">
-                    <div className="h-px w-full bg-[#dfe7d8]" />
-                    <span className="absolute bg-white px-2 text-[0.68rem] uppercase font-bold text-[#6f7e73]">
-                      Or with email
-                    </span>
-                  </div>
-
-                  {/* Email Sign Up Form */}
-                  <form onSubmit={handleCreateAccount} className="space-y-3 text-xs">
-                    <div>
-                      <label className="mb-1 block font-semibold text-[#48574c]">
-                        Full Name
-                      </label>
-                      <div className="relative">
-                        <User size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
-                        <input
-                          type="text"
-                          value={accountName}
-                          onChange={(e) => setAccountName(e.target.value)}
-                          placeholder="e.g. Alain Nkweta"
-                          className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] py-2.5 pl-9 pr-3 text-xs text-[#10251d] outline-none transition focus:bg-white focus:border-[#2d6130]"
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block font-semibold text-[#48574c]">
-                        Email Address *
-                      </label>
-                      <div className="relative">
-                        <Mail size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
-                        <input
-                          type="email"
-                          required
-                          value={accountEmail}
-                          onChange={(e) => setAccountEmail(e.target.value)}
-                          placeholder="farmer@cocoatrace.cm"
-                          className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] py-2.5 pl-9 pr-3 text-xs text-[#10251d] outline-none transition focus:bg-white focus:border-[#2d6130]"
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block font-semibold text-[#48574c]">
-                        Password * (6+ characters)
-                      </label>
-                      <div className="relative">
-                        <Lock size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
-                        <input
-                          type="password"
-                          required
-                          value={accountPassword}
-                          onChange={(e) => setAccountPassword(e.target.value)}
-                          placeholder="••••••••"
-                          className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] py-2.5 pl-9 pr-3 text-xs text-[#10251d] outline-none transition focus:bg-white focus:border-[#2d6130]"
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block font-semibold text-[#48574c]">
-                        Confirm Password *
-                      </label>
-                      <div className="relative">
-                        <Lock size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
-                        <input
-                          type="password"
-                          required
-                          value={accountConfirmPassword}
-                          onChange={(e) => setAccountConfirmPassword(e.target.value)}
-                          placeholder="••••••••"
-                          className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] py-2.5 pl-9 pr-3 text-xs text-[#10251d] outline-none transition focus:bg-white focus:border-[#2d6130]"
-                        />
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={accountLoading}
-                      className="mt-2 w-full flex items-center justify-center gap-2 rounded-2xl bg-[#0b3528] px-4 py-3 text-xs font-bold text-white shadow-sm transition hover:bg-[#07241b] disabled:opacity-50 cursor-pointer"
-                    >
-                      <UserCheck size={15} />
-                      {accountLoading ? "Creating Account..." : "Create Account & Continue"}
-                    </button>
-                  </form>
-
-                  <p className="mt-4 text-center text-xs text-[#57655d]">
-                    Already have an account?{" "}
-                    <Link href="/login" className="font-bold text-[#2d6130] hover:underline">
+                  <p className="text-center text-xs text-[#57655d]">
+                    Already have an existing account?{" "}
+                    <Link href="/login?redirect=/signup" className="font-bold text-[#2d6130] hover:underline">
                       Sign In here
                     </Link>
                   </p>
@@ -600,7 +445,11 @@ function SignupContent() {
                 {user ? (
                   <div className="flex items-center gap-2 rounded-full bg-[#edf7e8] px-3 py-1.5 text-xs font-medium text-[#1a4936]">
                     <span className="h-2 w-2 rounded-full bg-[#2a7a33]" />
-                    <span>Connected: {user.displayName || user.email}</span>
+                    <span>
+                      {needsOnboarding
+                        ? `Onboarding: ${user.displayName || user.email} (Register a plot to complete)`
+                        : `Connected: ${user.displayName || user.email}`}
+                    </span>
                   </div>
                 ) : (
                   <div className="flex items-center gap-2 rounded-full border border-[#dfe7d8] bg-[#f7f8f3] px-3 py-1.5 text-xs font-medium text-[#57655d]">
@@ -1010,7 +859,7 @@ function SignupContent() {
             </div>
 
             <p className="mt-2 text-xs text-[#57655d]">
-              To anchor this plot and issue EUDR documentation, connect your account with Google or enter an email.
+              Connect your Google account to anchor this plot and issue EUDR documentation.
             </p>
 
             {authModalError && (
@@ -1045,92 +894,63 @@ function SignupContent() {
                     d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
                   />
                 </svg>
-                Continue with Google
+                {authModalLoading ? "Connecting Google..." : "Continue with Google"}
               </button>
 
-              <div className="relative my-2 flex items-center justify-center">
-                <div className="h-px w-full bg-[#dfe7d8]" />
-                <span className="absolute bg-white px-2 text-[0.62rem] uppercase font-bold text-[#6f7e73]">
-                  Or with email
-                </span>
-              </div>
-
-              <div className="flex rounded-xl border border-[#dfe7d8] bg-[#f7f8f3] p-1 text-[0.68rem] font-semibold">
-                <button
-                  type="button"
-                  onClick={() => setAuthModalMode("signup")}
-                  className={`flex-1 rounded-lg py-1 transition cursor-pointer ${
-                    authModalMode === "signup" ? "bg-white text-[#10251d] shadow-sm" : "text-[#57655d]"
-                  }`}
-                >
-                  Create Account
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAuthModalMode("signin")}
-                  className={`flex-1 rounded-lg py-1 transition cursor-pointer ${
-                    authModalMode === "signin" ? "bg-white text-[#10251d] shadow-sm" : "text-[#57655d]"
-                  }`}
-                >
-                  Sign In
-                </button>
-              </div>
-
-              <form onSubmit={handleAuthModalSubmit} className="space-y-3 text-xs">
-                {authModalMode === "signup" && (
+              {!showExistingEmailLogin ? (
+                <div className="pt-2 text-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowExistingEmailLogin(true)}
+                    className="text-[11px] font-semibold text-[#57655d] hover:text-[#10251d] underline cursor-pointer"
+                  >
+                    Already have an existing email account? Sign in
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleAuthModalSubmit} className="space-y-3 border-t border-[#edf1ea] pt-3 text-xs">
                   <div>
-                    <label className="mb-1 block font-semibold text-[#48574c]">Your Name</label>
+                    <label className="mb-1 block font-semibold text-[#48574c]">Email Address *</label>
                     <input
-                      type="text"
-                      value={authModalName}
-                      onChange={(e) => setAuthModalName(e.target.value)}
-                      placeholder="e.g. Alain Nkweta"
+                      type="email"
+                      required
+                      value={authModalEmail}
+                      onChange={(e) => setAuthModalEmail(e.target.value)}
+                      placeholder="farmer@cocoatrace.cm"
                       className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] px-3.5 py-2.5 text-xs text-[#10251d] outline-none"
                     />
                   </div>
-                )}
 
-                <div>
-                  <label className="mb-1 block font-semibold text-[#48574c]">Email Address *</label>
-                  <input
-                    type="email"
-                    required
-                    value={authModalEmail}
-                    onChange={(e) => setAuthModalEmail(e.target.value)}
-                    placeholder="farmer@cocoatrace.cm"
-                    className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] px-3.5 py-2.5 text-xs text-[#10251d] outline-none"
-                  />
-                </div>
+                  <div>
+                    <label className="mb-1 block font-semibold text-[#48574c]">Password *</label>
+                    <input
+                      type="password"
+                      required
+                      value={authModalPassword}
+                      onChange={(e) => setAuthModalPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] px-3.5 py-2.5 text-xs text-[#10251d] outline-none"
+                    />
+                  </div>
 
-                <div>
-                  <label className="mb-1 block font-semibold text-[#48574c]">Password *</label>
-                  <input
-                    type="password"
-                    required
-                    value={authModalPassword}
-                    onChange={(e) => setAuthModalPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] px-3.5 py-2.5 text-xs text-[#10251d] outline-none"
-                  />
-                </div>
-
-                <div className="flex gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowAuthModal(false)}
-                    className="flex-1 rounded-2xl border border-[#dfe7d8] px-4 py-2.5 font-semibold text-[#57655d] hover:bg-[#f7f8f3] cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={authModalLoading}
-                    className="flex-1 rounded-2xl bg-[#0b3528] px-4 py-2.5 font-bold text-white transition hover:bg-[#07241b] disabled:opacity-50 cursor-pointer"
-                  >
-                    {authModalLoading ? "Saving..." : authModalMode === "signup" ? "Register & Save" : "Sign In & Save"}
-                  </button>
-                </div>
-              </form>
+                  <div className="flex gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowExistingEmailLogin(false)}
+                      className="flex-1 rounded-2xl border border-[#dfe7d8] px-4 py-2.5 font-semibold text-[#57655d] hover:bg-[#f7f8f3] cursor-pointer"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={authModalLoading}
+                      className="flex-1 rounded-2xl bg-[#0b3528] px-4 py-2.5 font-bold text-white transition hover:bg-[#07241b] disabled:opacity-50 cursor-pointer"
+                    >
+                      {authModalLoading ? "Signing In..." : "Sign In & Save"}
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
         </div>

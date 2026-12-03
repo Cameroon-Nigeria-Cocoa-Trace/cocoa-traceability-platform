@@ -387,7 +387,7 @@ export async function POST(req: NextRequest) {
         const isAuthorized =
           farm.farmerId === user.userId ||
           isAdmin ||
-          (await isCooperativeAuthorizedForFarm(user.userId, farm));
+          (await isCooperativeAuthorizedForFarm(user.userId, { ...farm, farmId: farmSnapshot.id }));
 
         if (!isAuthorized) {
           throw new ApiError(
@@ -743,7 +743,7 @@ export async function GET(req: NextRequest) {
     const isFarmAuthorized =
       farm.farmerId === user.userId ||
       isAdmin ||
-      (await isCooperativeAuthorizedForFarm(user.userId, farm));
+      (await isCooperativeAuthorizedForFarm(user.userId, { ...farm, farmId: farmSnapshot.id }));
 
     if (!isFarmAuthorized) {
       throw new ApiError(

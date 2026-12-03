@@ -7,6 +7,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { getCertificateApplication } from "@/services/certificateService";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { isAuthorizedForCertificateOperation } from "@/lib/certificateAuthorization";
+import {
+  isCooperativeAuthorizedForFarmer,
+  getCooperativeActorInfo,
+} from "@/lib/serverCooperativeAuth";
 
 export async function GET(
   req: NextRequest,
@@ -35,9 +39,15 @@ export async function GET(
       );
     }
 
-    // 2. Enforce Authorization Requirement: Only the applicant or an authorized reviewer can view internal application details
+    // 2. Enforce Authorization Requirement: Only the applicant, affiliated cooperative, or an authorized reviewer can view internal application details
     const canReadInternal = await isAuthorizedForCertificateOperation(user.userId, "read_internal");
-    if (application.applicantId !== user.userId && !canReadInternal) {
+    const appData = application as unknown as { targetCooperativeOrgId?: string };
+    const isAffiliatedCoop =
+      (await isCooperativeAuthorizedForFarmer(user.userId, application.applicantId)) ||
+      (typeof appData.targetCooperativeOrgId === "string" &&
+        (await getCooperativeActorInfo(user.userId)).cooperativeOrgIds.includes(appData.targetCooperativeOrgId));
+
+    if (application.applicantId !== user.userId && !canReadInternal && !isAffiliatedCoop) {
       return NextResponse.json(
         { success: false, error: "Authorization Error: Cannot access another user's certificate application details." },
         { status: 403 }

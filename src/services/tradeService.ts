@@ -53,6 +53,10 @@ import {
   calculateTransferFee,
   executeCertificateTransferInTransaction,
 } from "./transferService";
+import {
+  isCooperativeAuthorizedForHolding,
+  isPlatformAdmin,
+} from "@/lib/serverCooperativeAuth";
 
 export function cleanData<T>(obj: T): T {
   if (obj === null || typeof obj !== "object") {
@@ -799,7 +803,13 @@ export async function getSellerInfoForListing(
 
   const isSeller =
     verifiedBuyerUid === listing.sellerHolderId ||
-    verifiedBuyerUid === listing.createdByUid;
+    verifiedBuyerUid === listing.createdByUid ||
+    (await isCooperativeAuthorizedForHolding(verifiedBuyerUid, {
+      holderId: listing.sellerHolderId,
+      holderType: listing.sellerHolderType,
+      lotId: listing.lotId,
+    })) ||
+    (await isPlatformAdmin(verifiedBuyerUid));
 
   let accessGrantedAt = listing.createdAt;
   let unlockedViaPreviousSellerAccess = false;
@@ -825,47 +835,74 @@ export async function getSellerInfoForListing(
       accessCheck.accessRecord.listingId !== cleanListingId;
   }
 
-  // Only farmer-owned listings can expose farm contact details until
-  // verified contact profiles exist for other seller entity types.
   if (listing.sellerHolderType !== "farmer") {
-    // Fallback to user profile if available for non-farmer sellers
-    const userSnap = await firebaseAdminDb
-      .collection("users")
-      .doc(listing.sellerHolderId)
-      .get();
+    const candidateDocPromises = [
+      firebaseAdminDb.collection("cooperatives").doc(listing.sellerHolderId).get(),
+      firebaseAdminDb.collection("cooperative_organizations").doc(listing.sellerHolderId).get(),
+      firebaseAdminDb.collection("cooperative_profiles").doc(listing.sellerHolderId).get(),
+      firebaseAdminDb.collection("users").doc(listing.sellerHolderId).get(),
+    ];
+    if (listing.createdByUid && listing.createdByUid !== listing.sellerHolderId) {
+      candidateDocPromises.push(
+        firebaseAdminDb.collection("users").doc(listing.createdByUid).get()
+      );
+    }
 
-    if (userSnap.exists) {
-      const u = userSnap.data() || {};
-      const contactName =
-        typeof u.displayName === "string" && u.displayName.trim()
-          ? u.displayName.trim()
-          : typeof u.name === "string"
-            ? u.name.trim()
-            : "";
-      const phone =
-        typeof u.phone === "string" && u.phone.trim()
-          ? u.phone.trim()
-          : typeof u.phoneNumber === "string"
-            ? u.phoneNumber.trim()
-            : "";
-      const email = typeof u.email === "string" ? u.email.trim() : "";
-      const location =
-        typeof u.location === "string" && u.location.trim()
-          ? u.location.trim()
-          : "Cameroon";
+    let contactName = "";
+    let phone = "";
+    let email = "";
+    let location = "Cameroon";
 
-      if (contactName || phone || email) {
-        return {
-          sellerHolderId: listing.sellerHolderId,
-          sellerHolderType: listing.sellerHolderType,
-          contactName,
-          phone,
-          email,
-          location,
-          accessGrantedAt,
-          unlockedViaPreviousSellerAccess,
-        };
+    const snaps = await Promise.all(candidateDocPromises);
+    for (const snap of snaps) {
+      if (!snap.exists) continue;
+      const u = snap.data() || {};
+      if (!contactName) {
+        contactName =
+          typeof u.organizationName === "string" && u.organizationName.trim()
+            ? u.organizationName.trim()
+            : typeof u.name === "string" && u.name.trim()
+              ? u.name.trim()
+              : typeof u.displayName === "string" && u.displayName.trim()
+                ? u.displayName.trim()
+                : "";
       }
+      if (!phone) {
+        phone =
+          typeof u.phone === "string" && u.phone.trim()
+            ? u.phone.trim()
+            : typeof u.phoneNumber === "string" && u.phoneNumber.trim()
+              ? u.phoneNumber.trim()
+              : typeof u.contactPhone === "string" && u.contactPhone.trim()
+                ? u.contactPhone.trim()
+                : "";
+      }
+      if (!email) {
+        email =
+          typeof u.email === "string" && u.email.trim()
+            ? u.email.trim()
+            : typeof u.contactEmail === "string" && u.contactEmail.trim()
+              ? u.contactEmail.trim()
+              : "";
+      }
+      if (location === "Cameroon" && typeof u.location === "string" && u.location.trim()) {
+        location = u.location.trim();
+      } else if (location === "Cameroon" && typeof u.region === "string" && u.region.trim()) {
+        location = [u.village, u.region, "Cameroon"].filter(Boolean).join(", ");
+      }
+    }
+
+    if (contactName || phone || email) {
+      return {
+        sellerHolderId: listing.sellerHolderId,
+        sellerHolderType: listing.sellerHolderType,
+        contactName: contactName || `Verified Seller (${listing.sellerHolderId.slice(-6)})`,
+        phone,
+        email,
+        location,
+        accessGrantedAt,
+        unlockedViaPreviousSellerAccess,
+      };
     }
 
     throw new Error(
@@ -964,7 +1001,6 @@ export async function declareOffPlatformSale(
   input: DeclareOffPlatformSaleInput
 ): Promise<TradeRecord> {
   const actorUid = resolveAuthenticatedUserUid(input.actorUid);
-  void actorUid;
 
   if (!input.listingId || !input.listingId.trim()) {
     throw new Error("Validation Error: listingId is required.");
@@ -1001,6 +1037,23 @@ export async function declareOffPlatformSale(
       throw new Error(`Lookup Error: Marketplace listing "${input.listingId}" does not exist.`);
     }
     const listing = listingSnap.data() as MarketplaceListing;
+
+    const isDirectOwner =
+      listing.sellerHolderId === actorUid ||
+      listing.createdByUid === actorUid;
+    const isAuthorizedCoopOrAdmin =
+      isDirectOwner ||
+      (await isCooperativeAuthorizedForHolding(actorUid, {
+        holderId: listing.sellerHolderId,
+        holderType: listing.sellerHolderType,
+        lotId: listing.lotId,
+      })) ||
+      (await isPlatformAdmin(actorUid));
+    if (!isAuthorizedCoopOrAdmin) {
+      throw new Error(
+        "Authorization Error: Only the listing seller or an authorized cooperative can declare an off-platform sale."
+      );
+    }
 
     let sourceHoldingSnap: any = null;
     if (listing.certificationType === "certified" && listing.sourceHoldingId) {
@@ -1184,7 +1237,15 @@ export async function concludeNegotiationDeal(
     const accSnap2 = accRef2 ? await tx.get(accRef2) : null;
 
     // 2. VALIDATIONS
-    const isOwner = listing.sellerHolderId === cleanSellerUid || listing.createdByUid === cleanSellerUid;
+    const isOwner =
+      listing.sellerHolderId === cleanSellerUid ||
+      listing.createdByUid === cleanSellerUid ||
+      (await isCooperativeAuthorizedForHolding(cleanSellerUid, {
+        holderId: listing.sellerHolderId,
+        holderType: listing.sellerHolderType,
+        lotId: listing.lotId,
+      })) ||
+      (await isPlatformAdmin(cleanSellerUid));
     if (!isOwner) {
       throw new Error("Security Error: Only the owner/seller of this listing can conclude negotiations.");
     }
@@ -1546,7 +1607,14 @@ export async function confirmTradeByBuyer(tradeId: string, buyerUid: string): Pr
     }
 
     const trade = tradeSnap.data() as TradeRecord;
-    const isBuyer = trade.buyerId === cleanBuyerUid;
+    const isBuyer =
+      trade.buyerId === cleanBuyerUid ||
+      (await isCooperativeAuthorizedForHolding(cleanBuyerUid, {
+        holderId: trade.buyerId,
+        holderType: trade.buyerHolderType || "cooperative",
+        lotId: trade.lotId,
+      })) ||
+      (await isPlatformAdmin(cleanBuyerUid));
     if (!isBuyer) {
       throw new Error("Authorization Error: Only the designated buyer can confirm this trade.");
     }
@@ -1666,7 +1734,14 @@ export async function rejectTradeByBuyer(
     }
 
     const trade = tradeSnap.data() as TradeRecord;
-    const isBuyer = trade.buyerId === cleanBuyerUid;
+    const isBuyer =
+      trade.buyerId === cleanBuyerUid ||
+      (await isCooperativeAuthorizedForHolding(cleanBuyerUid, {
+        holderId: trade.buyerId,
+        holderType: trade.buyerHolderType || "cooperative",
+        lotId: trade.lotId,
+      })) ||
+      (await isPlatformAdmin(cleanBuyerUid));
     if (!isBuyer) {
       throw new Error("Authorization Error: Only the designated buyer can reject this trade.");
     }

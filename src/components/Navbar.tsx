@@ -13,7 +13,7 @@ export function Navbar() {
   const [open, setOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
   const pathname = usePathname();
-  const { user, logout, isCooperative, userRole, isAdmin: contextIsAdmin } = useFirebase();
+  const { user, logout, isCooperative, userRole, isAdmin: contextIsAdmin, needsOnboarding, onboardingChecked } = useFirebase();
   const { language, setLanguage, t } = useLanguage();
 
   useEffect(() => {
@@ -21,11 +21,14 @@ export function Navbar() {
   }, []);
 
   const effectiveUser = mounted ? user : null;
-  const isAdmin = mounted ? contextIsAdmin || userRole === "admin" : false;
-  const isWarehouse = mounted ? !isAdmin && userRole === "warehouse" : false;
-  const isCoop = !isAdmin && ((mounted ? isCooperative : false) || (mounted ? userRole === "cooperative" : false));
-  const isAgent = mounted ? !isAdmin && userRole === "agent" : false;
-  const dashboardHref = isAdmin
+  const isPendingOnboarding = Boolean(effectiveUser && onboardingChecked && needsOnboarding);
+  const isAdmin = mounted && !isPendingOnboarding ? contextIsAdmin || userRole === "admin" : false;
+  const isWarehouse = mounted && !isPendingOnboarding ? !isAdmin && userRole === "warehouse" : false;
+  const isCoop = !isPendingOnboarding && !isAdmin && ((mounted ? isCooperative : false) || (mounted ? userRole === "cooperative" : false));
+  const isAgent = mounted && !isPendingOnboarding ? !isAdmin && userRole === "agent" : false;
+  const dashboardHref = isPendingOnboarding
+    ? "/get-started?onboarding=required"
+    : isAdmin
     ? "/dashboard/admin"
     : isWarehouse
     ? "/dashboard/warehouse"
@@ -38,8 +41,16 @@ export function Navbar() {
   const links = [
     [t("nav.home", "Home"), "/"],
     [t("nav.marketplace", "Marketplace"), "/marketplace"],
-    ...(effectiveUser ? [[t("nav.dashboard", "Dashboard"), dashboardHref]] : []),
-    ...(isAdmin
+    ...(effectiveUser
+      ? [
+          isPendingOnboarding
+            ? ["Complete Onboarding", "/get-started?onboarding=required"]
+            : [t("nav.dashboard", "Dashboard"), dashboardHref],
+        ]
+      : []),
+    ...(isPendingOnboarding
+      ? []
+      : isAdmin
       ? [[t("nav.admin", "Admin Workspace"), "/dashboard/admin"]]
       : isWarehouse
       ? [[t("nav.warehouse", "Warehouse Workspace"), "/dashboard/warehouse"]]
@@ -119,7 +130,9 @@ export function Navbar() {
               <div className="flex items-center gap-2">
                 <span
                   className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold border whitespace-nowrap ${
-                    isAdmin
+                    isPendingOnboarding
+                      ? "bg-amber-400/20 text-amber-200 border-amber-300/50"
+                      : isAdmin
                       ? "bg-[#b8f58b]/20 text-[#b8f58b] border-[#b8f58b]/40"
                       : isWarehouse
                       ? "bg-teal-400/20 text-teal-300 border-teal-400/40"
@@ -130,7 +143,9 @@ export function Navbar() {
                       : "bg-[#2d6130]/40 text-[#b8f58b] border-[#2d6130]"
                   }`}
                 >
-                  {isAdmin
+                  {isPendingOnboarding
+                    ? "Onboarding"
+                    : isAdmin
                     ? t("role.admin", "Admin")
                     : isWarehouse
                     ? t("role.warehouse", "Warehouse")
@@ -230,9 +245,19 @@ export function Navbar() {
                   </Link>
                 )}
 
-                <Link href="/signup" className="rounded-full bg-[#b8f58b] px-5 py-3 text-center font-semibold text-[#073b2b] text-sm" onClick={() => setOpen(false)}>
-                  {t("nav.register_farm", "Register Your Farm")}
-                </Link>
+                {isPendingOnboarding ? (
+                  <Link href="/get-started?onboarding=required" className="rounded-full bg-[#b8f58b] px-5 py-3 text-center font-semibold text-[#073b2b] text-sm" onClick={() => setOpen(false)}>
+                    Complete Role Onboarding
+                  </Link>
+                ) : effectiveUser ? (
+                  <Link href={dashboardHref} className="rounded-full bg-[#b8f58b] px-5 py-3 text-center font-semibold text-[#073b2b] text-sm" onClick={() => setOpen(false)}>
+                    {t("nav.dashboard", "Open Dashboard")}
+                  </Link>
+                ) : (
+                  <Link href="/signup" className="rounded-full bg-[#b8f58b] px-5 py-3 text-center font-semibold text-[#073b2b] text-sm" onClick={() => setOpen(false)}>
+                    {t("nav.register_farm", "Register Your Farm")}
+                  </Link>
+                )}
               </div>
             </div>
           </div>

@@ -452,11 +452,31 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "update_permissions") {
-      const assoc: FarmerCooperativeAssociation = {
+      const key = `${farmerId}_${cooperativeOrgId}`;
+      let existingCoopUserId = cooperativeUserId || undefined;
+      if (!existingCoopUserId) {
+        try {
+          const existingSnap = await firebaseAdminDb
+            .collection("farmerCooperativeAssociations")
+            .doc(key)
+            .get();
+          if (existingSnap.exists) {
+            const existingData = existingSnap.data();
+            if (existingData?.cooperativeUserId) {
+              existingCoopUserId = String(existingData.cooperativeUserId);
+            }
+          }
+        } catch {
+          // Continue
+        }
+      }
+
+      const assoc: FarmerCooperativeAssociation & { cooperativeUserId?: string } = {
         associationId,
         farmerId,
         farmerName,
         cooperativeOrgId,
+        ...(existingCoopUserId ? { cooperativeUserId: existingCoopUserId } : {}),
         cooperativeOrgName,
         cooperativeEmail,
         cooperativePhone,
@@ -476,7 +496,6 @@ export async function POST(req: NextRequest) {
       };
       await cooperativeStore.saveAssociation(assoc);
       try {
-        const key = `${assoc.farmerId}_${assoc.cooperativeOrgId}`;
         await firebaseAdminDb.collection("farmerCooperativeAssociations").doc(key).set(assoc);
       } catch {
         // Fallback already handled

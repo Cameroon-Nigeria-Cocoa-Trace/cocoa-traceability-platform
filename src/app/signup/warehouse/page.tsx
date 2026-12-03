@@ -10,8 +10,6 @@ import { doc, setDoc } from "firebase/firestore";
 import {
   Building2,
   ShieldCheck,
-  Mail,
-  Phone,
   AlertCircle,
   CheckCircle2,
   ArrowRight,
@@ -23,7 +21,7 @@ import { warehouseStore } from "@/lib/warehouse/warehouseStore";
 
 export default function WarehouseSignupPage() {
   const router = useRouter();
-  const { signUpWithEmail, user } = useFirebase();
+  const { loginWithGoogle, user, loading: authLoading, setUserRole, refreshUserProfile, logout } = useFirebase();
 
   // Facility Type
   const [facilityType, setFacilityType] = useState<"bonded" | "inland">("bonded");
@@ -41,15 +39,13 @@ export default function WarehouseSignupPage() {
   const [capacityTonnes, setCapacityTonnes] = useState<number>(300);
 
   // Facility Custodian / Manager Details
-  const [managerFullName, setManagerFullName] = useState("");
-  const [credentialType, setCredentialType] = useState<"email" | "phone">("email");
-  const [identifier, setIdentifier] = useState("");
+  const [managerFullNameInput, setManagerFullName] = useState<string | null>(null);
+  const managerFullName = managerFullNameInput ?? (user?.displayName || "");
   const [managerPhone, setManagerPhone] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
 
   // UI state
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -109,34 +105,10 @@ export default function WarehouseSignupPage() {
       return;
     }
 
-    const cleanIdentifier = identifier.trim();
-    if (!cleanIdentifier) {
-      setError(
-        credentialType === "email"
-          ? "Manager email address is required."
-          : "Manager phone number is required."
-      );
+    const authUser = user || auth.currentUser;
+    if (!authUser) {
+      setError("Please connect your Google account first to complete warehouse registration.");
       return;
-    }
-
-    if (password.length < 6) {
-      setError("Password must be at least 6 characters.");
-      return;
-    }
-
-    if (password !== confirmPassword) {
-      setError("Passwords do not match.");
-      return;
-    }
-
-    let authEmail = cleanIdentifier;
-    if (credentialType === "phone") {
-      const cleanPhoneDigits = cleanIdentifier.replace(/\D/g, "");
-      if (cleanPhoneDigits.length < 8) {
-        setError("Please enter a valid phone number (at least 8 digits).");
-        return;
-      }
-      authEmail = `wh_phone_${cleanPhoneDigits}@phone.tracetrade.cm`;
     }
 
     try {
@@ -147,20 +119,10 @@ export default function WarehouseSignupPage() {
         localStorage.setItem("cocoatrace_pending_role", "warehouse");
       }
 
-      // 1. Create or verify Firebase Auth user
-      let authUser = user;
-      if (!authUser) {
-        await signUpWithEmail(authEmail, password, cleanManagerName);
-        authUser = auth.currentUser;
-      }
-
-      if (!authUser) {
-        throw new Error("Failed to create authenticated user account.");
-      }
-
       const now = new Date().toISOString();
       const facilityId = `wh_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
       const orgId = `org_${facilityId}`;
+      const accountEmail = authUser.email || `${authUser.uid}@tracetrade.cm`;
       const effectiveLicense =
         licenseNumber.trim() ||
         (facilityType === "bonded"
@@ -176,11 +138,8 @@ export default function WarehouseSignupPage() {
           facilityType === "bonded" ? effectiveLicense : undefined,
         headquartersAddress:
           address.trim() || `${cityOrLGA} Industrial Hub, ${stateOrRegion}`,
-        contactEmail:
-          credentialType === "email"
-            ? cleanIdentifier
-            : `${authUser.uid}@tracetrade.cm`,
-        contactPhone: managerPhone.trim() || cleanIdentifier,
+        contactEmail: accountEmail,
+        contactPhone: managerPhone.trim() || "+234 800 000 0000",
         facilities: [facilityId],
         status: "active",
         createdAt: now,
@@ -210,11 +169,8 @@ export default function WarehouseSignupPage() {
         operationalStatus: "operational",
         adminStatus: "active",
         managerUserId: authUser.uid,
-        contactEmail:
-          credentialType === "email"
-            ? cleanIdentifier
-            : `${authUser.uid}@tracetrade.cm`,
-        contactPhone: managerPhone.trim() || cleanIdentifier,
+        contactEmail: accountEmail,
+        contactPhone: managerPhone.trim() || "+234 800 000 0000",
         createdAt: now,
         updatedAt: now,
       };
@@ -231,10 +187,11 @@ export default function WarehouseSignupPage() {
       const userDocData = {
         id: authUser.uid,
         displayName: cleanManagerName,
-        email: authUser.email || (credentialType === "email" ? cleanIdentifier : ""),
-        phone: managerPhone.trim() || cleanIdentifier,
+        email: accountEmail,
+        phone: managerPhone.trim() || "+234 800 000 0000",
         role: "warehouse",
         accountType: "warehouse",
+        onboardingCompleted: true,
         facilityId,
         facilityName: cleanFacilityName,
         organizationId: orgId,
@@ -251,10 +208,16 @@ export default function WarehouseSignupPage() {
       await warehouseStore.saveFacility(facilityRecord);
       await warehouseStore.saveOrganization(orgRecord);
 
+      setUserRole("warehouse");
+      if (typeof window !== "undefined") {
+        localStorage.setItem("cocoatrace_user_role", "warehouse");
+      }
+      await refreshUserProfile();
+
       setSuccess("Warehouse facility registered successfully! Opening your workspace...");
       setTimeout(() => {
         router.push("/dashboard/warehouse");
-      }, 1000);
+      }, 900);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg || "Failed to complete registration. Please check your details and try again.");
@@ -555,103 +518,84 @@ export default function WarehouseSignupPage() {
                 />
               </div>
 
-              {/* Credential Type Toggle */}
               <div>
                 <label className="block text-xs font-bold uppercase tracking-wider text-[#57655d] mb-1.5">
-                  Sign In Identifier Type
+                  Direct Contact Phone
                 </label>
-                <div className="grid grid-cols-2 gap-3 max-w-sm">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCredentialType("email");
-                      setIdentifier("");
-                    }}
-                    className={`flex items-center justify-center gap-2 py-2 px-4 rounded-xl border text-xs font-semibold transition cursor-pointer ${
-                      credentialType === "email"
-                        ? "bg-[#0b3528] text-white border-[#0b3528]"
-                        : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
-                    }`}
-                  >
-                    <Mail size={14} /> Email Address
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCredentialType("phone");
-                      setIdentifier("");
-                    }}
-                    className={`flex items-center justify-center gap-2 py-2 px-4 rounded-xl border text-xs font-semibold transition cursor-pointer ${
-                      credentialType === "phone"
-                        ? "bg-[#0b3528] text-white border-[#0b3528]"
-                        : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
-                    }`}
-                  >
-                    <Phone size={14} /> Phone Number
-                  </button>
-                </div>
+                <input
+                  type="tel"
+                  value={managerPhone}
+                  onChange={(e) => setManagerPhone(e.target.value)}
+                  placeholder="+234 803 777 6543"
+                  className="w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 text-sm text-[#10251d] focus:border-[#2d6130] focus:ring-1 focus:ring-[#2d6130] outline-none"
+                />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-[#57655d] mb-1.5">
-                    {credentialType === "email" ? "Manager Email Address *" : "Manager Phone Number *"}
-                  </label>
-                  <input
-                    type={credentialType === "email" ? "email" : "tel"}
-                    required
-                    value={identifier}
-                    onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder={
-                      credentialType === "email" ? "bassey.edet@cr-cocoaterminal.com" : "+234 803 000 0000"
-                    }
-                    className="w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 text-sm text-[#10251d] focus:border-[#2d6130] focus:ring-1 focus:ring-[#2d6130] outline-none"
-                  />
+              {authLoading ? (
+                <div className="rounded-2xl border border-[#edf1ea] bg-[#fafcf9] p-4 text-xs text-[#57655d]">
+                  Verifying your signed-in account...
                 </div>
-
-                <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-[#57655d] mb-1.5">
-                    Direct Contact Phone
-                  </label>
-                  <input
-                    type="tel"
-                    value={managerPhone}
-                    onChange={(e) => setManagerPhone(e.target.value)}
-                    placeholder="+234 803 777 6543"
-                    className="w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 text-sm text-[#10251d] focus:border-[#2d6130] focus:ring-1 focus:ring-[#2d6130] outline-none"
-                  />
+              ) : user ? (
+                <div className="rounded-2xl border border-[#d2ecc8] bg-[#edf7e8] p-4 text-xs text-[#1a4936]">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <p className="font-bold text-sm text-[#10251d]">Authenticated Account Linked</p>
+                      <p className="mt-1">
+                        Signed in as <strong>{user.displayName || user.email}</strong>
+                        {user.email ? ` (${user.email})` : ""}. Your Warehouse Custody facility will be linked directly to this account.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => logout()}
+                      className="shrink-0 rounded-full border border-[#2d6130]/30 bg-white px-4 py-2 text-[11px] font-bold text-[#10251d] hover:bg-[#f7f8f3] cursor-pointer"
+                    >
+                      Switch Account
+                    </button>
+                  </div>
                 </div>
-
-                <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-[#57655d] mb-1.5">
-                    Password (min 6 characters) *
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 text-sm text-[#10251d] focus:border-[#2d6130] focus:ring-1 focus:ring-[#2d6130] outline-none"
-                  />
+              ) : (
+                <div className="rounded-2xl border border-[#dfe7d8] bg-[#fafcf9] p-5 text-xs space-y-4">
+                  <div>
+                    <p className="font-bold text-sm text-[#10251d]">Connect Your Google Account</p>
+                    <p className="mt-1 text-[#57655d]">
+                      Sign in with Google to anchor your warehouse facility. No separate email/phone or password setup is required.
+                    </p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={googleLoading}
+                      onClick={async () => {
+                        try {
+                          setError(null);
+                          setGoogleLoading(true);
+                          await loginWithGoogle();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "Google authentication failed.");
+                        } finally {
+                          setGoogleLoading(false);
+                        }
+                      }}
+                      className="inline-flex items-center justify-center gap-2.5 rounded-2xl border border-[#dfe7d8] bg-white px-5 py-3 text-xs font-bold text-[#10251d] shadow-sm transition hover:bg-[#f7f8f3] disabled:opacity-50 cursor-pointer"
+                    >
+                      <svg className="h-4 w-4" viewBox="0 0 24 24">
+                        <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.8-2.4 3.65v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.14z" />
+                        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.15C3.26 21.36 7.33 24 12 24z" />
+                        <path fill="#FBBC05" d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.13-1.55.38-2.27V6.58H1.25C.45 8.18 0 10.03 0 12s.45 3.82 1.25 5.42l4.03-3.15z" />
+                        <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z" />
+                      </svg>
+                      {googleLoading ? "Connecting Google..." : "Continue with Google"}
+                    </button>
+                    <Link
+                      href="/login?redirect=/signup/warehouse"
+                      className="inline-flex items-center justify-center rounded-2xl border border-[#dfe7d8] bg-white px-4 py-3 text-xs font-semibold text-[#57655d] hover:text-[#10251d]"
+                    >
+                      Sign in with existing account
+                    </Link>
+                  </div>
                 </div>
-
-                <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-[#57655d] mb-1.5">
-                    Confirm Password *
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full rounded-xl border border-gray-300 bg-white px-4 py-2.5 text-sm text-[#10251d] focus:border-[#2d6130] focus:ring-1 focus:ring-[#2d6130] outline-none"
-                  />
-                </div>
-              </div>
+              )}
             </div>
           </div>
 

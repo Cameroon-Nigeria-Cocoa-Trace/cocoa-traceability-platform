@@ -77,8 +77,16 @@ function DashboardContent() {
   } = useFirebase();
 
   useEffect(() => {
-    if (!authLoading && (isCooperative || userRole === "cooperative")) {
-      router.replace("/dashboard/cooperative");
+    if (!authLoading) {
+      if (isCooperative || userRole === "cooperative") {
+        router.replace("/dashboard/cooperative");
+      } else if (userRole === "warehouse") {
+        router.replace("/dashboard/warehouse");
+      } else if (userRole === "agent") {
+        router.replace("/dashboard/agent");
+      } else if (userRole === "admin") {
+        router.replace("/dashboard/admin");
+      }
     }
   }, [authLoading, isCooperative, userRole, router]);
 

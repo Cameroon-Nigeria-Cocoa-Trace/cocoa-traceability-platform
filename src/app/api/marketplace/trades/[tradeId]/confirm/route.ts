@@ -9,6 +9,7 @@ import { confirmTradeByBuyer, rejectTradeByBuyer } from "@/services/tradeService
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
 import { TradeRecord } from "@/types/traceability";
+import { isCooperativeAuthorizedForHolding, isPlatformAdmin } from "@/lib/serverCooperativeAuth";
 
 export async function POST(
   req: NextRequest,
@@ -39,7 +40,15 @@ export async function POST(
           return NextResponse.json({ success: false, error: "Trade not found" }, { status: 404 });
         }
         const data = snap.data() as TradeRecord;
-        if (data.buyerId !== user.userId) {
+        const isAuthorizedBuyer =
+          data.buyerId === user.userId ||
+          (await isCooperativeAuthorizedForHolding(user.userId, {
+            holderId: data.buyerId,
+            holderType: data.buyerHolderType || "cooperative",
+            lotId: data.lotId,
+          })) ||
+          (await isPlatformAdmin(user.userId));
+        if (!isAuthorizedBuyer) {
           return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 403 });
         }
         const now = new Date().toISOString();
@@ -101,7 +110,15 @@ export async function POST(
         return NextResponse.json({ success: false, error: "Trade not found" }, { status: 404 });
       }
       const data = snap.data() as TradeRecord;
-      if (data.buyerId !== user.userId) {
+      const isAuthorizedBuyer =
+        data.buyerId === user.userId ||
+        (await isCooperativeAuthorizedForHolding(user.userId, {
+          holderId: data.buyerId,
+          holderType: data.buyerHolderType || "cooperative",
+          lotId: data.lotId,
+        })) ||
+        (await isPlatformAdmin(user.userId));
+      if (!isAuthorizedBuyer) {
         return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 403 });
       }
       const now = new Date().toISOString();

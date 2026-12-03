@@ -2,6 +2,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/authServer";
 import { firebaseAdminAuth, firebaseAdminDb } from "@/lib/firebaseAdmin";
+import { isCooperativeAuthorizedForHolding } from "@/lib/serverCooperativeAuth";
 import type {
   CertificateHolding,
   QRCode,
@@ -159,12 +160,12 @@ export async function POST(
       }
 
       if (!isAdmin) {
-        // Organizational access remains denied until trusted server-side
-        // membership verification is implemented.
-        if (
-          holding.holderType.toLowerCase() !== "farmer" ||
-          holding.holderId !== user.userId
-        ) {
+        const isAuthorized = await isCooperativeAuthorizedForHolding(user.userId, {
+          holderId: holding.holderId,
+          holderType: holding.holderType,
+          lotId: holding.lotId,
+        });
+        if (!isAuthorized) {
           throw new Error(
             "Authorization Error: You are not authorized to repackage this QR."
           );

@@ -23,7 +23,11 @@
         "role": {
           "type": "string",
           "description": "User role",
-          "enum": ["farmer", "buyer", "cooperative", "admin"]
+          "enum": ["farmer", "buyer", "cooperative", "agent", "warehouse", "admin"]
+        },
+        "onboardingCompleted": {
+          "type": "boolean",
+          "description": "Whether the user has completed role selection and onboarding"
         },
         "createdAt": {
           "type": "string",

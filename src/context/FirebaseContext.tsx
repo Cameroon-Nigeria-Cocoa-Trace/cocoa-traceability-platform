@@ -14,6 +14,7 @@ import {
   onSnapshot,
   query,
   where,
+  limit,
 } from "firebase/firestore";
 import { CooperativeProfile } from "@/types/cooperative";
 import {
@@ -89,6 +90,7 @@ export interface UserProfileData {
   email: string;
   role: "farmer" | "cooperative" | "buyer" | "admin" | "agent" | "warehouse";
   accountType?: string;
+  onboardingCompleted?: boolean;
   cooperativeOrgId?: string;
   cooperativeOrgName?: string;
   agencyId?: string;
@@ -101,6 +103,8 @@ export interface UserProfileData {
 interface FirebaseContextType {
   user: User | null;
   loading: boolean;
+  needsOnboarding: boolean;
+  onboardingChecked: boolean;
   userRole: "farmer" | "cooperative" | "buyer" | "admin" | "agent" | "warehouse";
   isCooperative: boolean;
   isAgent: boolean;
@@ -109,6 +113,7 @@ interface FirebaseContextType {
   userProfile: UserProfileData | null;
   cooperativeProfile: CooperativeProfile | null;
   setUserRole: (role: "farmer" | "cooperative" | "agent" | "warehouse" | "admin") => void;
+  refreshUserProfile: () => Promise<void>;
   login: () => Promise<void>;
   loginWithGoogle: () => Promise<void>;
   loginWithEmail: (email: string, pass: string) => Promise<void>;
@@ -126,6 +131,8 @@ interface FirebaseContextType {
 const FirebaseContext = createContext<FirebaseContextType>({
   user: null,
   loading: true,
+  needsOnboarding: false,
+  onboardingChecked: false,
   userRole: "farmer",
   isCooperative: false,
   isAgent: false,
@@ -134,6 +141,7 @@ const FirebaseContext = createContext<FirebaseContextType>({
   userProfile: null,
   cooperativeProfile: null,
   setUserRole: () => {},
+  refreshUserProfile: async () => {},
   login: async () => {},
   loginWithGoogle: async () => {},
   loginWithEmail: async () => {},
@@ -173,12 +181,15 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   });
   const [userProfile, setUserProfile] = useState<UserProfileData | null>(null);
   const [cooperativeProfile, setCooperativeProfile] = useState<CooperativeProfile | null>(null);
+  const [needsOnboarding, setNeedsOnboarding] = useState(false);
+  const [onboardingChecked, setOnboardingChecked] = useState(false);
   const [lots] = useState<Product[]>([]);
   const [farms, setFarms] = useState<FarmRecord[]>([]);
   const [pendingDrafts, setPendingDrafts] = useState<PendingFarmDraft[]>([]);
 
   const setUserRole = useCallback((newRole: "farmer" | "cooperative" | "agent" | "warehouse" | "admin") => {
     setUserRoleState(newRole);
+    setNeedsOnboarding(false);
     if (typeof window !== "undefined") {
       localStorage.setItem("cocoatrace_user_role", newRole);
     }
@@ -190,6 +201,371 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const syncUserProfileFromFirestore = useCallback(async (currentUser: User | null) => {
+    if (!currentUser) {
+      if (typeof window !== "undefined" && !localStorage.getItem("cocoatrace_is_demo")) {
+        setUser(null);
+        setUserProfile(null);
+        setCooperativeProfile(null);
+        setUserRoleState("farmer");
+        setNeedsOnboarding(false);
+        localStorage.removeItem("cocoatrace_auth_user");
+        localStorage.removeItem("cocoatrace_user_role");
+        localStorage.removeItem("cocoatrace_pending_role");
+      }
+      setOnboardingChecked(true);
+      return;
+    }
+
+    if (currentUser.uid.startsWith("demo_producer_")) {
+      setNeedsOnboarding(false);
+      setOnboardingChecked(true);
+      return;
+    }
+
+    setUser(currentUser);
+    if (typeof window !== "undefined") {
+      localStorage.setItem(
+        "cocoatrace_auth_user",
+        JSON.stringify({
+          uid: currentUser.uid,
+          displayName: currentUser.displayName,
+          email: currentUser.email,
+        })
+      );
+    }
+
+    // Check role-specific profiles and existing onboarding evidence in Firestore
+    let coopProf: CooperativeProfile | null = null;
+    let coopOrgId: string | undefined = undefined;
+    let coopOrgName: string | undefined = undefined;
+    let hasAgentProfile = false;
+    let agentProfData: Record<string, unknown> | null = null;
+    let hasWarehouseFacility = false;
+    let warehouseFacData: Record<string, unknown> | null = null;
+    let hasExistingFarm = false;
+
+    try {
+      const coopProfSnap = await getDoc(doc(db, "cooperative_profiles", `coop_usr_${currentUser.uid}`));
+      if (coopProfSnap.exists()) {
+        coopProf = coopProfSnap.data() as CooperativeProfile;
+      } else {
+        const q = query(collection(db, "cooperative_profiles"), where("userId", "==", currentUser.uid), limit(1));
+        const qs = await getDocs(q);
+        if (!qs.empty) {
+          coopProf = qs.docs[0].data() as CooperativeProfile;
+        }
+      }
+    } catch {
+      // Fallback handled
+    }
+
+    if (!coopProf) {
+      try {
+        const orgQ1 = query(collection(db, "cooperative_organizations"), where("createdBy", "==", currentUser.uid), limit(1));
+        const orgQs1 = await getDocs(orgQ1);
+        if (!orgQs1.empty) {
+          const orgData = orgQs1.docs[0].data();
+          coopOrgId = orgData.id;
+          coopOrgName = orgData.name;
+        } else {
+          const orgQ2 = query(collection(db, "cooperative_organizations"), where("adminId", "==", currentUser.uid), limit(1));
+          const orgQs2 = await getDocs(orgQ2);
+          if (!orgQs2.empty) {
+            const orgData = orgQs2.docs[0].data();
+            coopOrgId = orgData.id;
+            coopOrgName = orgData.name;
+          } else {
+            const coopQ1 = query(collection(db, "cooperatives"), where("createdBy", "==", currentUser.uid), limit(1));
+            const coopQs1 = await getDocs(coopQ1);
+            if (!coopQs1.empty) {
+              const coopData = coopQs1.docs[0].data();
+              coopOrgId = coopQs1.docs[0].id;
+              coopOrgName = coopData.name;
+            } else {
+              const coopQ2 = query(collection(db, "cooperatives"), where("adminId", "==", currentUser.uid), limit(1));
+              const coopQs2 = await getDocs(coopQ2);
+              if (!coopQs2.empty) {
+                const coopData = coopQs2.docs[0].data();
+                coopOrgId = coopQs2.docs[0].id;
+                coopOrgName = coopData.name;
+              }
+            }
+          }
+        }
+      } catch {
+        // Fallback handled
+      }
+    }
+
+    // Check agent profile
+    try {
+      const agtSnap = await getDoc(doc(db, "agent_profiles", `agt_usr_${currentUser.uid}`));
+      if (agtSnap.exists()) {
+        hasAgentProfile = true;
+        agentProfData = agtSnap.data() as Record<string, unknown>;
+      } else {
+        const agtQ = query(collection(db, "agent_profiles"), where("userId", "==", currentUser.uid), limit(1));
+        const agtQs = await getDocs(agtQ);
+        if (!agtQs.empty) {
+          hasAgentProfile = true;
+          agentProfData = agtQs.docs[0].data() as Record<string, unknown>;
+        }
+      }
+    } catch {
+      // Fallback handled
+    }
+
+    // Check warehouse facility
+    try {
+      const whQ = query(collection(db, "warehouse_facilities"), where("managerUserId", "==", currentUser.uid), limit(1));
+      const whQs = await getDocs(whQ);
+      if (!whQs.empty) {
+        hasWarehouseFacility = true;
+        warehouseFacData = whQs.docs[0].data() as Record<string, unknown>;
+      }
+    } catch {
+      // Fallback handled
+    }
+
+    // Check if user has already registered at least one farm (legacy onboarded farmers)
+    try {
+      const farmQ = query(collection(db, "farms"), where("farmerId", "==", currentUser.uid), limit(1));
+      const farmQs = await getDocs(farmQ);
+      hasExistingFarm = !farmQs.empty;
+    } catch {
+      hasExistingFarm = false;
+    }
+
+    try {
+      const userRef = doc(db, "users", currentUser.uid);
+      const userSnap = await getDoc(userRef);
+
+      let hasAdminDoc = false;
+      try {
+        const adminDocSnap = await getDoc(doc(db, "admins", currentUser.uid));
+        hasAdminDoc = adminDocSnap.exists();
+      } catch {
+        hasAdminDoc = false;
+      }
+
+      const cachedPendingRole =
+        typeof window !== "undefined" ? localStorage.getItem("cocoatrace_pending_role") : null;
+      let roleToSet: "farmer" | "cooperative" | "buyer" | "admin" | "agent" | "warehouse" = "farmer";
+      let isOnboarded = false;
+
+      if (userSnap.exists()) {
+        const existingData = userSnap.data();
+        const storedRole = (existingData.role || existingData.accountType) as string | undefined;
+
+        // Self-heal: if an account has an explicit non-admin role in Firestore (e.g. "farmer")
+        // but carries a stale client-generated admins/{uid} doc, remove the stale admins doc.
+        if (hasAdminDoc && storedRole && storedRole !== "admin") {
+          await deleteDoc(doc(db, "admins", currentUser.uid)).catch(() => {});
+          hasAdminDoc = false;
+        }
+
+        // Determine authoritative role strictly from this user's Firestore records
+        if (storedRole === "admin" || (!storedRole && hasAdminDoc)) {
+          roleToSet = "admin";
+        } else if (storedRole === "warehouse" || (!storedRole && hasWarehouseFacility)) {
+          roleToSet = "warehouse";
+        } else if (storedRole === "agent" || (!storedRole && hasAgentProfile)) {
+          roleToSet = "agent";
+        } else if (storedRole === "cooperative" || coopProf || coopOrgId) {
+          roleToSet = "cooperative";
+        } else if (storedRole === "buyer") {
+          roleToSet = "buyer";
+        } else if (storedRole === "farmer" || hasExistingFarm) {
+          roleToSet = "farmer";
+        }
+
+        const hasTrustedRoleRecord = Boolean(
+          hasAdminDoc ||
+          coopProf ||
+          coopOrgId ||
+          hasAgentProfile ||
+          hasWarehouseFacility ||
+          hasExistingFarm ||
+          existingData.cooperativeUserId ||
+          existingData.cooperativeOrgId
+        );
+
+        if (existingData.onboardingCompleted === true) {
+          isOnboarded = true;
+        } else if (existingData.onboardingCompleted === false) {
+          isOnboarded = hasTrustedRoleRecord;
+        } else if (
+          roleToSet === "admin" ||
+          roleToSet === "cooperative" ||
+          roleToSet === "agent" ||
+          roleToSet === "warehouse" ||
+          roleToSet === "buyer"
+        ) {
+          isOnboarded = Boolean(storedRole || hasTrustedRoleRecord);
+        } else if (roleToSet === "farmer") {
+          // A user doc with role: "farmer" created previously without completing farm onboarding
+          // must still go through onboarding unless they have a registered farm or cooperative linkage.
+          isOnboarded = Boolean(
+            hasExistingFarm ||
+            existingData.cooperativeUserId ||
+            existingData.cooperativeOrgId ||
+            cachedPendingRole === "farmer"
+          );
+        }
+
+        if (!isOnboarded) {
+          setUserProfile(null);
+          setCooperativeProfile(null);
+          setNeedsOnboarding(true);
+          setUserRoleState("farmer");
+          if (typeof window !== "undefined") {
+            localStorage.removeItem("cocoatrace_user_role");
+            localStorage.removeItem("cocoatrace_pending_role");
+          }
+          setOnboardingChecked(true);
+          return;
+        }
+
+        if (
+          (currentUser.displayName && existingData.displayName !== currentUser.displayName) ||
+          existingData.role !== roleToSet ||
+          existingData.onboardingCompleted !== true
+        ) {
+          await updateDoc(userRef, {
+            displayName: currentUser.displayName || existingData.displayName || "User",
+            role: roleToSet,
+            accountType: roleToSet,
+            onboardingCompleted: true,
+          }).catch(() => {});
+        }
+
+        setUserProfile({
+          id: currentUser.uid,
+          displayName: currentUser.displayName || existingData.displayName || "User",
+          email: currentUser.email || existingData.email || "",
+          role: roleToSet,
+          accountType: roleToSet,
+          onboardingCompleted: true,
+          cooperativeOrgId: existingData.cooperativeOrgId || coopProf?.cooperativeOrgId || coopOrgId,
+          cooperativeOrgName: existingData.cooperativeOrgName || coopProf?.cooperativeOrgName || coopOrgName,
+          agencyId: existingData.agencyId || (agentProfData?.agencyId as string | undefined),
+          agencyName: existingData.agencyName || (agentProfData?.agencyName as string | undefined),
+          facilityId: existingData.facilityId || (warehouseFacData?.id as string | undefined),
+          facilityName: existingData.facilityName || (warehouseFacData?.name as string | undefined),
+          organizationId: existingData.organizationId || (warehouseFacData?.organizationId as string | undefined),
+        });
+      } else {
+        // No users/{uid} document exists yet.
+        // Only assign a role & create users/{uid} if the user has trusted role-specific records
+        // or completed an explicit role onboarding form submission (cachedPendingRole).
+        if (hasAdminDoc) {
+          roleToSet = "admin";
+          isOnboarded = true;
+        } else if (hasWarehouseFacility || cachedPendingRole === "warehouse") {
+          roleToSet = "warehouse";
+          isOnboarded = true;
+        } else if (hasAgentProfile || cachedPendingRole === "agent") {
+          roleToSet = "agent";
+          isOnboarded = true;
+        } else if (coopProf || coopOrgId || cachedPendingRole === "cooperative") {
+          roleToSet = "cooperative";
+          isOnboarded = true;
+        } else if (hasExistingFarm || cachedPendingRole === "farmer") {
+          roleToSet = "farmer";
+          isOnboarded = true;
+        } else {
+          // Brand-new Google/email user without an account or completed onboarding form:
+          // DO NOT auto-assign "farmer" and DO NOT create users/{uid}!
+          setUserProfile(null);
+          setCooperativeProfile(null);
+          setNeedsOnboarding(true);
+          setUserRoleState("farmer");
+          if (typeof window !== "undefined") {
+            localStorage.removeItem("cocoatrace_user_role");
+            localStorage.removeItem("cocoatrace_pending_role");
+          }
+          setOnboardingChecked(true);
+          return;
+        }
+
+        const newProf: UserProfileData = {
+          id: currentUser.uid,
+          displayName: currentUser.displayName || "User",
+          email: currentUser.email || "",
+          role: roleToSet,
+          accountType: roleToSet,
+          onboardingCompleted: true,
+          cooperativeOrgId: coopProf?.cooperativeOrgId || coopOrgId || "",
+          cooperativeOrgName: coopProf?.cooperativeOrgName || coopOrgName || "",
+          agencyId: (agentProfData?.agencyId as string | undefined) || undefined,
+          agencyName: (agentProfData?.agencyName as string | undefined) || undefined,
+          facilityId: (warehouseFacData?.id as string | undefined) || undefined,
+          facilityName: (warehouseFacData?.name as string | undefined) || undefined,
+        };
+
+        await setDoc(
+          userRef,
+          {
+            ...newProf,
+            createdAt: new Date().toISOString(),
+          },
+          { merge: true }
+        ).catch(() => {});
+
+        setUserProfile(newProf);
+      }
+
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("cocoatrace_pending_role");
+      }
+
+      if (coopProf) {
+        setCooperativeProfile(coopProf);
+      } else if (roleToSet === "cooperative") {
+        const userSnapData = userSnap.exists() ? userSnap.data() : null;
+        const orgId = userSnapData?.cooperativeOrgId || coopOrgId || `org_coop_${currentUser.uid}`;
+        const orgName =
+          userSnapData?.cooperativeOrgName ||
+          coopOrgName ||
+          (currentUser.displayName ? `${currentUser.displayName} Cooperative Society` : "Cooperative Society");
+        setCooperativeProfile({
+          id: `coop_usr_${currentUser.uid}`,
+          userId: currentUser.uid,
+          fullName: currentUser.displayName || userSnapData?.displayName || "Cooperative Representative",
+          email: currentUser.email || userSnapData?.email || "",
+          phone: userSnapData?.phone || "",
+          accountType: userSnapData?.accountType === "personal" ? "personal" : "organizational",
+          cooperativeOrgId: orgId,
+          cooperativeOrgName: orgName,
+          role: userSnapData?.cooperativeRole || "manager",
+          status: "active",
+          createdAt: userSnapData?.createdAt || new Date().toISOString(),
+          updatedAt: userSnapData?.updatedAt || new Date().toISOString(),
+        });
+      } else {
+        setCooperativeProfile(null);
+      }
+
+      setNeedsOnboarding(false);
+      setUserRoleState(roleToSet);
+      if (typeof window !== "undefined") {
+        localStorage.setItem("cocoatrace_user_role", roleToSet);
+      }
+    } catch (err) {
+      console.warn("Could not sync user profile to Firestore:", err);
+      if (!coopProf && !coopOrgId && !hasAgentProfile && !hasWarehouseFacility && !hasExistingFarm) {
+        setNeedsOnboarding(true);
+      }
+    } finally {
+      setOnboardingChecked(true);
+    }
+  }, []);
+
+  const refreshUserProfile = useCallback(async () => {
+    await syncUserProfileFromFirestore(auth.currentUser);
+  }, [syncUserProfileFromFirestore]);
+
   // Auth Listener and Redirect Handler
   useEffect(() => {
     // Check redirect result
@@ -200,237 +576,14 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       // Never retain the previous account's farms across auth changes.
       setFarms([]);
-      if (currentUser) {
-        setUser(currentUser);
-        if (typeof window !== "undefined") {
-          localStorage.setItem(
-            "cocoatrace_auth_user",
-            JSON.stringify({
-              uid: currentUser.uid,
-              displayName: currentUser.displayName,
-              email: currentUser.email,
-            })
-          );
-        }
-
-        // Check cooperative profile by userId or email in Firestore
-        let coopProf: CooperativeProfile | null = null;
-        let coopOrgId: string | undefined = undefined;
-        let coopOrgName: string | undefined = undefined;
-
-        try {
-          // Direct cooperative_profiles lookup
-          const coopProfSnap = await getDoc(doc(db, "cooperative_profiles", `coop_usr_${currentUser.uid}`));
-          if (coopProfSnap.exists()) {
-            coopProf = coopProfSnap.data() as CooperativeProfile;
-          } else {
-            const q = query(collection(db, "cooperative_profiles"), where("userId", "==", currentUser.uid));
-            const qs = await getDocs(q);
-            if (!qs.empty) {
-              coopProf = qs.docs[0].data() as CooperativeProfile;
-            }
-          }
-        } catch {
-          // Fallback handled
-        }
-
-        if (!coopProf) {
-          try {
-            // Check cooperative_organizations by createdBy and adminId
-            const orgQ1 = query(collection(db, "cooperative_organizations"), where("createdBy", "==", currentUser.uid));
-            const orgQs1 = await getDocs(orgQ1);
-            if (!orgQs1.empty) {
-              const orgData = orgQs1.docs[0].data();
-              coopOrgId = orgData.id;
-              coopOrgName = orgData.name;
-            } else {
-              const orgQ2 = query(collection(db, "cooperative_organizations"), where("adminId", "==", currentUser.uid));
-              const orgQs2 = await getDocs(orgQ2);
-              if (!orgQs2.empty) {
-                const orgData = orgQs2.docs[0].data();
-                coopOrgId = orgData.id;
-                coopOrgName = orgData.name;
-              } else {
-                // Check cooperatives collection
-                const coopQ1 = query(collection(db, "cooperatives"), where("createdBy", "==", currentUser.uid));
-                const coopQs1 = await getDocs(coopQ1);
-                if (!coopQs1.empty) {
-                  const coopData = coopQs1.docs[0].data();
-                  coopOrgId = coopQs1.docs[0].id;
-                  coopOrgName = coopData.name;
-                } else {
-                  const coopQ2 = query(collection(db, "cooperatives"), where("adminId", "==", currentUser.uid));
-                  const coopQs2 = await getDocs(coopQ2);
-                  if (!coopQs2.empty) {
-                    const coopData = coopQs2.docs[0].data();
-                    coopOrgId = coopQs2.docs[0].id;
-                    coopOrgName = coopData.name;
-                  }
-                }
-              }
-            }
-          } catch {
-            // Fallback handled
-          }
-        }
-
-        // Sync user document safely in Firestore adhering to security rules
-        try {
-          const userRef = doc(db, "users", currentUser.uid);
-          const userSnap = await getDoc(userRef);
-
-          let hasAdminDoc = false;
-          try {
-            const adminDocSnap = await getDoc(doc(db, "admins", currentUser.uid));
-            hasAdminDoc = adminDocSnap.exists();
-          } catch {
-            hasAdminDoc = false;
-          }
-
-          const cachedPendingRole =
-            typeof window !== "undefined" ? localStorage.getItem("cocoatrace_pending_role") : null;
-          let roleToSet: "farmer" | "cooperative" | "buyer" | "admin" | "agent" | "warehouse" = "farmer";
-
-          if (userSnap.exists()) {
-            const existingData = userSnap.data();
-            const storedRole = (existingData.role || existingData.accountType) as string | undefined;
-
-            // Self-heal: if an account has an explicit non-admin role in Firestore (e.g. "farmer")
-            // but carries a stale client-generated admins/{uid} doc, remove the stale admins doc.
-            if (hasAdminDoc && storedRole && storedRole !== "admin") {
-              await deleteDoc(doc(db, "admins", currentUser.uid)).catch(() => {});
-              hasAdminDoc = false;
-            }
-
-            // Determine authoritative role strictly from this user's Firestore records (never stale localStorage)
-            if (storedRole === "admin" || (!storedRole && hasAdminDoc)) {
-              roleToSet = "admin";
-            } else if (storedRole === "warehouse") {
-              roleToSet = "warehouse";
-            } else if (storedRole === "agent") {
-              roleToSet = "agent";
-            } else if (storedRole === "cooperative") {
-              roleToSet = "cooperative";
-            } else if (storedRole === "buyer") {
-              roleToSet = "buyer";
-            } else if (storedRole === "farmer") {
-              roleToSet = "farmer";
-            } else if (coopProf || coopOrgId) {
-              roleToSet = "cooperative";
-            } else {
-              roleToSet = "farmer";
-            }
-
-            if (
-              (currentUser.displayName && existingData.displayName !== currentUser.displayName) ||
-              existingData.role !== roleToSet
-            ) {
-              await updateDoc(userRef, {
-                displayName: currentUser.displayName || existingData.displayName || "User",
-                role: roleToSet,
-                accountType: roleToSet,
-              }).catch(() => {});
-            }
-
-            setUserProfile({
-              id: currentUser.uid,
-              displayName: currentUser.displayName || existingData.displayName || "User",
-              email: currentUser.email || existingData.email || "",
-              role: roleToSet,
-              accountType: roleToSet,
-              cooperativeOrgId: existingData.cooperativeOrgId || coopProf?.cooperativeOrgId || coopOrgId,
-              cooperativeOrgName: existingData.cooperativeOrgName || coopProf?.cooperativeOrgName || coopOrgName,
-              agencyId: existingData.agencyId,
-              agencyName: existingData.agencyName,
-              facilityId: existingData.facilityId,
-              facilityName: existingData.facilityName,
-              organizationId: existingData.organizationId,
-            });
-          } else {
-            // New user registration
-            if (hasAdminDoc) {
-              roleToSet = "admin";
-            } else if (cachedPendingRole === "warehouse") {
-              roleToSet = "warehouse";
-            } else if (cachedPendingRole === "agent") {
-              roleToSet = "agent";
-            } else if (cachedPendingRole === "cooperative" || coopProf || coopOrgId) {
-              roleToSet = "cooperative";
-            } else {
-              roleToSet = "farmer";
-            }
-
-            const newProf: UserProfileData = {
-              id: currentUser.uid,
-              displayName: currentUser.displayName || "User",
-              email: currentUser.email || "",
-              role: roleToSet,
-              accountType: roleToSet,
-              cooperativeOrgId: coopProf?.cooperativeOrgId || coopOrgId || "",
-              cooperativeOrgName: coopProf?.cooperativeOrgName || coopOrgName || "",
-            };
-
-            await setDoc(userRef, {
-              ...newProf,
-              createdAt: new Date().toISOString(),
-            }).catch(() => {});
-
-            setUserProfile(newProf);
-          }
-
-          if (typeof window !== "undefined") {
-            localStorage.removeItem("cocoatrace_pending_role");
-          }
-
-          if (coopProf) {
-            setCooperativeProfile(coopProf);
-          } else if (roleToSet === "cooperative") {
-            const userSnapData = userSnap.exists() ? userSnap.data() : null;
-            const orgId = userSnapData?.cooperativeOrgId || coopOrgId || `org_coop_${currentUser.uid}`;
-            const orgName =
-              userSnapData?.cooperativeOrgName ||
-              coopOrgName ||
-              (currentUser.displayName ? `${currentUser.displayName} Cooperative Society` : "Cooperative Society");
-            setCooperativeProfile({
-              id: `coop_usr_${currentUser.uid}`,
-              userId: currentUser.uid,
-              fullName: currentUser.displayName || userSnapData?.displayName || "Cooperative Representative",
-              email: currentUser.email || userSnapData?.email || "",
-              phone: userSnapData?.phone || "",
-              accountType: userSnapData?.accountType === "personal" ? "personal" : "organizational",
-              cooperativeOrgId: orgId,
-              cooperativeOrgName: orgName,
-              role: userSnapData?.cooperativeRole || "manager",
-              status: "active",
-              createdAt: userSnapData?.createdAt || new Date().toISOString(),
-              updatedAt: userSnapData?.updatedAt || new Date().toISOString(),
-            });
-          }
-
-          setUserRoleState(roleToSet);
-          if (typeof window !== "undefined") {
-            localStorage.setItem("cocoatrace_user_role", roleToSet);
-          }
-        } catch (err) {
-          console.warn("Could not sync user profile to Firestore:", err);
-        }
-      } else {
-        // If there is no live Firebase user and no manual demo session, clear
-        if (typeof window !== "undefined" && !localStorage.getItem("cocoatrace_is_demo")) {
-          setUser(null);
-          setUserProfile(null);
-          setCooperativeProfile(null);
-          setUserRoleState("farmer");
-          localStorage.removeItem("cocoatrace_auth_user");
-          localStorage.removeItem("cocoatrace_user_role");
-          localStorage.removeItem("cocoatrace_pending_role");
-        }
-      }
+      setLoading(true);
+      setOnboardingChecked(false);
+      await syncUserProfileFromFirestore(currentUser);
       setLoading(false);
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [syncUserProfileFromFirestore]);
 
 
   // Fetch Farms from Firestore (Scoped securely by authenticated user UID and cooperative associations)
@@ -540,19 +693,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       setUserProfile(null);
       setCooperativeProfile(null);
+      setOnboardingChecked(false);
       const cred = await authLoginWithGoogle();
       if (cred?.user) {
-        setUser(cred.user as unknown as User);
-        if (typeof window !== "undefined") {
-          localStorage.setItem(
-            "cocoatrace_auth_user",
-            JSON.stringify({
-              uid: cred.user.uid,
-              displayName: cred.user.displayName,
-              email: cred.user.email,
-            })
-          );
-        }
+        const signedInUser = cred.user as unknown as User;
+        setUser(signedInUser);
+        await syncUserProfileFromFirestore(signedInUser);
       }
     } catch (error) {
       console.error("Google login failed:", error);
@@ -568,19 +714,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       setUserProfile(null);
       setCooperativeProfile(null);
+      setOnboardingChecked(false);
       const cred = await authLoginWithEmail(email, pass);
       if (cred?.user) {
-        setUser(cred.user as unknown as User);
-        if (typeof window !== "undefined") {
-          localStorage.setItem(
-            "cocoatrace_auth_user",
-            JSON.stringify({
-              uid: cred.user.uid,
-              displayName: cred.user.displayName,
-              email: cred.user.email,
-            })
-          );
-        }
+        const signedInUser = cred.user as unknown as User;
+        setUser(signedInUser);
+        await syncUserProfileFromFirestore(signedInUser);
       }
     } catch (error) {
       console.error("Email login failed:", error);
@@ -595,19 +734,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       setUserProfile(null);
       setCooperativeProfile(null);
+      setOnboardingChecked(false);
       const cred = await authSignUpWithEmail(email, pass, displayName);
       if (cred?.user) {
-        setUser(cred.user as unknown as User);
-        if (typeof window !== "undefined") {
-          localStorage.setItem(
-            "cocoatrace_auth_user",
-            JSON.stringify({
-              uid: cred.user.uid,
-              displayName: displayName || cred.user.displayName,
-              email: cred.user.email,
-            })
-          );
-        }
+        const signedInUser = cred.user as unknown as User;
+        setUser(signedInUser);
+        await syncUserProfileFromFirestore(signedInUser);
       }
     } catch (error) {
       console.error("Email sign up failed:", error);
@@ -625,6 +757,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     } as unknown as User;
 
     setUser(demoUser);
+    setNeedsOnboarding(false);
+    setOnboardingChecked(true);
     if (typeof window !== "undefined") {
       localStorage.setItem("cocoatrace_is_demo", "true");
       localStorage.setItem("cocoatrace_auth_user", JSON.stringify(demoUser));
@@ -645,6 +779,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       setUserProfile(null);
       setCooperativeProfile(null);
       setUserRoleState("farmer");
+      setNeedsOnboarding(false);
+      setOnboardingChecked(true);
       await logoutUser();
       if (typeof window !== "undefined") {
         window.location.href = "/";
@@ -724,14 +860,15 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     const uniqueSuffix = Math.random().toString(36).substring(2, 8).toUpperCase();
     const generatedUniqueId = `TTN-CM-2026-${uniqueSuffix}`;
     const nowIso = new Date().toISOString();
-    const effectiveFarmerId = user?.uid || "demo_producer_local";
+    const activeUser = user || auth.currentUser;
+    const effectiveFarmerId = activeUser?.uid || "demo_producer_local";
 
     const farmPayload = {
       ...data,
       farmId,
       farmUniqueId: data.farmUniqueId || generatedUniqueId,
       farmerId: effectiveFarmerId,
-      farmerName: data.farmerName || user?.displayName || "Registered Farmer",
+      farmerName: data.farmerName || activeUser?.displayName || "Registered Farmer",
       sizeHectares: Number(data.sizeHectares) || 2.5,
       createdAt: nowIso,
       registrationDate: data.registrationDate || nowIso.split("T")[0],
@@ -744,7 +881,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       // Offline mode: store purely in local IndexedDB draft store
       // DO NOT write to Firestore via client SDK, DO NOT add to registered farms state
       await savePendingFarmDraft(farmId, effectiveFarmerId, farmPayload);
-      const updatedDrafts = await getPendingFarmDrafts(user?.uid);
+      const updatedDrafts = await getPendingFarmDrafts(activeUser?.uid);
       setPendingDrafts(updatedDrafts);
       throw new Error(
         "Offline Pending Draft: Network is unavailable. Your farm has been securely saved locally to IndexedDB as an unvalidated draft. It will be submitted for official server validation and registration when you are back online."
@@ -752,12 +889,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     }
 
     // Online path: Must pass through server-side authenticated validation endpoint
-    if (!user) {
+    if (!activeUser) {
       throw new Error("Authentication Required: You must be signed in to officially register a farm plot.");
     }
 
     try {
-      const idToken = await user.getIdToken();
+      const idToken = await activeUser.getIdToken();
       const res = await fetch("/api/farms", {
         method: "POST",
         headers: {
@@ -774,6 +911,25 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
       const resData = await res.json();
       const registeredFarm: FarmRecord = resData.farm;
+
+      // Ensure farmer user profile is marked onboarded unless caller already holds a distinct role
+      if (needsOnboarding || !userProfile) {
+        await setDoc(
+          doc(db, "users", activeUser.uid),
+          {
+            id: activeUser.uid,
+            displayName: data.farmerName || activeUser.displayName || "Registered Farmer",
+            email: data.farmerEmail || activeUser.email || "",
+            phone: data.farmerPhone || "",
+            role: "farmer",
+            accountType: "farmer",
+            onboardingCompleted: true,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        ).catch(() => {});
+        await syncUserProfileFromFirestore(activeUser);
+      }
 
       // Add to registered farms state only upon confirmed server validation
       setFarms((prev) => [registeredFarm, ...prev.filter((f) => f.id !== registeredFarm.id)]);
@@ -890,6 +1046,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       value={{
         user,
         loading,
+        needsOnboarding,
+        onboardingChecked,
         userRole,
         isCooperative: userRole === "cooperative",
         isAgent: userRole === "agent",
@@ -898,6 +1056,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         userProfile,
         cooperativeProfile,
         setUserRole,
+        refreshUserProfile,
         login,
         loginWithGoogle,
         loginWithEmail,

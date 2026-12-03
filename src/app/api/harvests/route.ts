@@ -5,6 +5,11 @@ import {
   firebaseAdminDb,
 } from "@/lib/firebaseAdmin";
 import { getAuthenticatedUser } from "@/lib/authServer";
+import {
+  isCooperativeAuthorizedForFarm,
+  getAffiliatedFarmIds,
+  getCooperativeActorInfo,
+} from "@/lib/serverCooperativeAuth";
 import type {
   Harvest,
   HarvestStatus,
@@ -99,84 +104,12 @@ async function assertFarmAccess(
 
   const farm = farmSnap.data() as JsonObject;
 
-  if (farm.farmerId === userId || isAdmin) {
+  if (
+    farm.farmerId === userId ||
+    isAdmin ||
+    (await isCooperativeAuthorizedForFarm(userId, { ...farm, farmId: farmSnap.id }))
+  ) {
     return farm;
-  }
-
-  try {
-    if (
-      farm.cooperativeUserId === userId ||
-      farm.cooperativeOrgId === userId ||
-      (typeof farm.cooperativeOrgId === "string" && farm.cooperativeOrgId.includes(userId))
-    ) {
-      return farm;
-    }
-
-    const userSnap = await firebaseAdminDb.collection("users").doc(userId).get();
-    if (userSnap.exists) {
-      const uData = userSnap.data();
-      const role = uData?.role || uData?.accountType;
-      const coopOrgId = uData?.cooperativeOrgId || uData?.cooperativeId;
-
-      if (role === "cooperative" || uData?.isCooperative) {
-        if (
-          (coopOrgId && (farm.cooperativeOrgId === coopOrgId || farm.cooperativeUserId === userId)) ||
-          farm.cooperativeUserId === userId
-        ) {
-          return farm;
-        }
-
-        const assocKey1 = `${farm.farmerId}_${userId}`;
-        const assocKey2 = coopOrgId ? `${farm.farmerId}_${coopOrgId}` : null;
-
-        const assocSnap1 = await firebaseAdminDb.collection("farmerCooperativeAssociations").doc(assocKey1).get();
-        if (assocSnap1.exists && assocSnap1.data()?.status === "active") {
-          return farm;
-        }
-
-        if (assocKey2) {
-          const assocSnap2 = await firebaseAdminDb.collection("farmerCooperativeAssociations").doc(assocKey2).get();
-          if (assocSnap2.exists && assocSnap2.data()?.status === "active") {
-            return farm;
-          }
-        }
-
-        const queryAssoc = await firebaseAdminDb
-          .collection("farmerCooperativeAssociations")
-          .where("farmerId", "==", farm.farmerId)
-          .where("status", "==", "active")
-          .get();
-
-        for (const docSnap of queryAssoc.docs) {
-          const assocData = docSnap.data();
-          if (
-            assocData.cooperativeUserId === userId ||
-            assocData.cooperativeOrgId === userId ||
-            (coopOrgId && assocData.cooperativeOrgId === coopOrgId)
-          ) {
-            return farm;
-          }
-        }
-
-        const memSnap = await firebaseAdminDb
-          .collection("cooperative_memberships")
-          .where("farmerId", "==", farm.farmerId)
-          .where("status", "==", "active")
-          .get();
-
-        for (const docSnap of memSnap.docs) {
-          const memData = docSnap.data();
-          if (
-            (coopOrgId && memData.cooperativeOrgId === coopOrgId) ||
-            memData.cooperativeOrgId === userId
-          ) {
-            return farm;
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.warn("Cooperative farm access check notice:", err);
   }
 
   throw new ApiError(
@@ -326,7 +259,15 @@ export async function POST(req: NextRequest) {
 
       const farm = farmSnap.data() as JsonObject;
 
-      if (farm.farmerId !== userId && !admin) {
+      const isAuthorizedToCreate =
+        farm.farmerId === userId ||
+        admin ||
+        (await isCooperativeAuthorizedForFarm(userId, {
+          ...farm,
+          farmId: farmSnap.id,
+        }));
+
+      if (!isAuthorizedToCreate) {
         throw new ApiError(
           403,
           "Authorization Error: You cannot create a harvest for this farm."
@@ -458,11 +399,6 @@ export async function GET(req: NextRequest) {
     const requestedFarmId = searchParams.get("farmId")?.trim();
 
     if (!productionRecordId && !requestedFarmId) {
-      const {
-        getAffiliatedFarmIds,
-        getCooperativeActorInfo,
-      } = await import("@/lib/serverCooperativeAuth");
-
       const targetFarmIds = new Set<string>();
       const userFarmsSnap = await firebaseAdminDb
         .collection("farms")
@@ -698,7 +634,15 @@ export async function PATCH(req: NextRequest) {
       const farm = farmSnap.data() as JsonObject;
       const production = productionSnap.data() as JsonObject;
 
-      if (farm.farmerId !== userId && !admin) {
+      const isAuthorizedToUpdate =
+        farm.farmerId === userId ||
+        admin ||
+        (await isCooperativeAuthorizedForFarm(userId, {
+          ...farm,
+          farmId: farmSnap.id,
+        }));
+
+      if (!isAuthorizedToUpdate) {
         throw new ApiError(
           403,
           "Authorization Error: You cannot update this harvest."

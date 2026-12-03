@@ -11,6 +11,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
 import {
+  getAffiliatedFarmerIds,
+  getCooperativeActorInfo,
+} from "@/lib/serverCooperativeAuth";
+import {
   MarketplaceListing,
   SellerAccessRecord,
   SellerNegotiationItem,
@@ -31,38 +35,60 @@ export async function GET(req: NextRequest) {
 
   try {
     const targetUid = user.userId;
+    const actorInfo = await getCooperativeActorInfo(targetUid);
+    const affiliatedFarmerIds =
+      actorInfo.isCooperative || actorInfo.cooperativeOrgIds.length > 0
+        ? await getAffiliatedFarmerIds(targetUid)
+        : [];
 
-    const [
-      bySellerHolderSnap,
-      byCreatedBySnap,
-      accessByHolderSnap,
-      accessBySellerSnap,
-      sellerPosSnap,
-    ] = await Promise.all([
-      firebaseAdminDb
-        .collection("marketplaceListings")
-        .where("sellerHolderId", "==", targetUid)
-        .get(),
-      firebaseAdminDb
-        .collection("marketplaceListings")
-        .where("createdByUid", "==", targetUid)
-        .get(),
-      firebaseAdminDb
-        .collection("sellerAccessRecords")
-        .where("sellerHolderId", "==", targetUid)
-        .get(),
-      firebaseAdminDb
-        .collection("sellerAccessRecords")
-        .where("sellerId", "==", targetUid)
-        .get(),
-      firebaseAdminDb
-        .collection("purchaseOrders")
-        .where("sellerId", "==", targetUid)
-        .get(),
-    ]);
+    const targetSellerIds = Array.from(
+      new Set<string>([targetUid, ...actorInfo.cooperativeOrgIds, ...affiliatedFarmerIds].filter(Boolean))
+    );
+
+    const sellerListingDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+    const sellerAccessDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+    const sellerPoDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+
+    for (let i = 0; i < targetSellerIds.length; i += 10) {
+      const chunk = targetSellerIds.slice(i, i + 10);
+      if (chunk.length === 0) continue;
+
+      const [
+        bySellerHolderSnap,
+        byCreatedBySnap,
+        accessByHolderSnap,
+        accessBySellerSnap,
+        sellerPosSnap,
+      ] = await Promise.all([
+        firebaseAdminDb
+          .collection("marketplaceListings")
+          .where("sellerHolderId", "in", chunk)
+          .get(),
+        firebaseAdminDb
+          .collection("marketplaceListings")
+          .where("createdByUid", "in", chunk)
+          .get(),
+        firebaseAdminDb
+          .collection("sellerAccessRecords")
+          .where("sellerHolderId", "in", chunk)
+          .get(),
+        firebaseAdminDb
+          .collection("sellerAccessRecords")
+          .where("sellerId", "in", chunk)
+          .get(),
+        firebaseAdminDb
+          .collection("purchaseOrders")
+          .where("sellerId", "in", chunk)
+          .get(),
+      ]);
+
+      sellerListingDocs.push(...bySellerHolderSnap.docs, ...byCreatedBySnap.docs);
+      sellerAccessDocs.push(...accessByHolderSnap.docs, ...accessBySellerSnap.docs);
+      sellerPoDocs.push(...sellerPosSnap.docs);
+    }
 
     const sellerListingsMap = new Map<string, MarketplaceListing>();
-    for (const d of [...bySellerHolderSnap.docs, ...byCreatedBySnap.docs]) {
+    for (const d of sellerListingDocs) {
       const l = d.data() as MarketplaceListing;
       if (l?.listingId) {
         sellerListingsMap.set(l.listingId, l);
@@ -71,7 +97,7 @@ export async function GET(req: NextRequest) {
 
     // Collect access records linked to this seller or any of their listings
     const accessMap = new Map<string, SellerAccessRecord>();
-    for (const d of [...accessByHolderSnap.docs, ...accessBySellerSnap.docs]) {
+    for (const d of sellerAccessDocs) {
       const r = d.data() as SellerAccessRecord;
       if (!r?.listingId) continue;
       accessMap.set(d.id, r);
@@ -119,7 +145,7 @@ export async function GET(req: NextRequest) {
       string,
       { poId: string; poNumber: string; status: string; createdAt: string }
     >();
-    for (const d of sellerPosSnap.docs) {
+    for (const d of sellerPoDocs) {
       const po = d.data() as {
         poId?: string;
         poNumber?: string;

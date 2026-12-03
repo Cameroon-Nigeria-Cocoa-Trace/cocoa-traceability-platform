@@ -74,7 +74,21 @@ export async function assertActorCanActForHolder(
     if (isAuthorized) return;
   }
 
-  // 2. Platform Admins have universal operational authority
+  // 2. Server-side cooperative, admin & organizational membership check (via Admin SDK)
+  if (typeof window === "undefined") {
+    try {
+      const { isCooperativeAuthorizedForHolding } = await import("@/lib/serverCooperativeAuth");
+      const authorized = await isCooperativeAuthorizedForHolding(cleanActorUid, {
+        holderId: cleanHolderId,
+        holderType,
+      });
+      if (authorized) return;
+    } catch {
+      // Continue to client/fallback checks
+    }
+  }
+
+  // 3. Platform Admins have universal operational authority
   try {
     const adminSnap = await getDoc(doc(db, "admins", cleanActorUid));
     if (adminSnap.exists()) return;
@@ -105,7 +119,7 @@ export async function assertActorCanActForHolder(
     // Continue
   }
 
-  // Cooperative: Actor UID may directly match holding entity or belong to cooperative profile
+  // Cooperative: Actor UID may directly match holding entity or belong to cooperative profile/org
   if (holderType === "cooperative") {
     if (cleanActorUid === cleanHolderId) return;
     try {
@@ -122,7 +136,7 @@ export async function assertActorCanActForHolder(
     }
   }
 
-  // 3. Farmer: Personal holding, actor must match farmer UID OR actor is authorized cooperative for this farmer
+  // 4. Farmer: Personal holding, actor must match farmer UID OR actor is authorized cooperative for this farmer
   if (holderType === "farmer") {
     if (cleanActorUid === cleanHolderId) return;
 
@@ -187,7 +201,7 @@ export async function assertActorCanActForHolder(
     );
   }
 
-  // 4. Organizational holder (Cooperative, Agent, Warehouse):
+  // 5. Organizational holder (Cooperative, Agent, Warehouse):
   throw new Error(
     `Authorization Error: Actor "${cleanActorUid}" is not authorized to act on behalf of ${holderType} entity "${cleanHolderId}".`
   );
@@ -245,7 +259,115 @@ export async function assertDestinationEntityValid(
     return;
   }
 
-  // 2. Default entity checks against Firestore:
+  // 2. Server-side entity verification via Admin SDK when running on server
+  if (typeof window === "undefined") {
+    try {
+      const { firebaseAdminDb } = await import("@/lib/firebaseAdmin");
+
+      if (cleanType === "farmer") {
+        const userSnap = await firebaseAdminDb.collection("users").doc(cleanHolderId).get();
+        if (userSnap.exists) {
+          const userData = userSnap.data();
+          const role = userData?.role || userData?.accountType;
+          if (!role || role === "farmer") return;
+          throw new Error(
+            `Destination Entity Error: Destination user "${cleanHolderId}" has role "${role}", which does not match requested destinationHolderType "farmer".`
+          );
+        }
+      } else if (cleanType === "cooperative") {
+        const [coopSnap, orgCoopSnap, orgSnap, userSnap, profQuerySnap] = await Promise.all([
+          firebaseAdminDb.collection("cooperatives").doc(cleanHolderId).get(),
+          firebaseAdminDb.collection("cooperative_organizations").doc(cleanHolderId).get(),
+          firebaseAdminDb.collection("organizations").doc(cleanHolderId).get(),
+          firebaseAdminDb.collection("users").doc(cleanHolderId).get(),
+          firebaseAdminDb
+            .collection("cooperative_profiles")
+            .where("cooperativeOrgId", "==", cleanHolderId)
+            .limit(1)
+            .get(),
+        ]);
+
+        if (coopSnap.exists) {
+          const coopData = coopSnap.data();
+          if (coopData?.type && coopData.type !== "cooperative") {
+            throw new Error(
+              `Destination Entity Error: Cooperative entity "${cleanHolderId}" has mismatched type "${coopData.type}", which does not match requested destinationHolderType "cooperative".`
+            );
+          }
+          return;
+        }
+        if (orgCoopSnap.exists || !profQuerySnap.empty) {
+          return;
+        }
+        if (orgSnap.exists) {
+          const orgData = orgSnap.data();
+          const orgType = String(orgData?.type || orgData?.organizationType || "").toLowerCase();
+          if (orgType && orgType !== "cooperative") {
+            throw new Error(
+              `Destination Entity Error: Organization entity "${cleanHolderId}" has type "${orgType}", which does not match requested destinationHolderType "cooperative".`
+            );
+          }
+          return;
+        }
+        if (userSnap.exists) {
+          const uData = userSnap.data();
+          const uRole = String(uData?.role || uData?.accountType || "").toLowerCase();
+          if (uRole === "cooperative" || uData?.isCooperative === true) {
+            return;
+          }
+        }
+      } else if (cleanType === "agent") {
+        const [agentSnap, orgSnap, userSnap] = await Promise.all([
+          firebaseAdminDb.collection("agents").doc(cleanHolderId).get(),
+          firebaseAdminDb.collection("organizations").doc(cleanHolderId).get(),
+          firebaseAdminDb.collection("users").doc(cleanHolderId).get(),
+        ]);
+        if (agentSnap.exists) {
+          const agentData = agentSnap.data();
+          if (agentData?.type && agentData.type !== "agent") {
+            throw new Error(
+              `Destination Entity Error: Agent entity "${cleanHolderId}" has mismatched type "${agentData.type}", which does not match requested destinationHolderType "agent".`
+            );
+          }
+          return;
+        }
+        if (orgSnap.exists) {
+          const orgData = orgSnap.data();
+          const orgType = String(orgData?.type || orgData?.organizationType || "").toLowerCase();
+          if (orgType && orgType !== "agent") {
+            throw new Error(
+              `Destination Entity Error: Organization entity "${cleanHolderId}" has type "${orgType}", which does not match requested destinationHolderType "agent".`
+            );
+          }
+          return;
+        }
+        if (userSnap.exists && (userSnap.data()?.role === "agent" || userSnap.data()?.accountType === "agent")) {
+          return;
+        }
+      } else if (cleanType === "warehouse") {
+        const [whSnap, userSnap] = await Promise.all([
+          firebaseAdminDb.collection("warehouses").doc(cleanHolderId).get(),
+          firebaseAdminDb.collection("users").doc(cleanHolderId).get(),
+        ]);
+        if (whSnap.exists) {
+          const whData = whSnap.data();
+          if (whData?.type && whData.type !== "warehouse") {
+            throw new Error(
+              `Destination Entity Error: Warehouse entity "${cleanHolderId}" has mismatched type "${whData.type}", which does not match requested destinationHolderType "warehouse".`
+            );
+          }
+          return;
+        }
+        if (userSnap.exists && (userSnap.data()?.role === "warehouse" || userSnap.data()?.accountType === "warehouse")) {
+          return;
+        }
+      }
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message.startsWith("Destination Entity Error")) throw err;
+    }
+  }
+
+  // 3. Default entity checks against client Firestore fallback:
   if (cleanType === "farmer") {
     try {
       const userSnap = await getDoc(doc(db, "users", cleanHolderId));
@@ -274,6 +396,10 @@ export async function assertDestinationEntityValid(
         }
         return;
       }
+      const coopOrgSnap = await getDoc(doc(db, "cooperative_organizations", cleanHolderId));
+      if (coopOrgSnap.exists()) {
+        return;
+      }
       const orgSnap = await getDoc(doc(db, "organizations", cleanHolderId));
       if (orgSnap.exists()) {
         const orgData = orgSnap.data();
@@ -284,6 +410,14 @@ export async function assertDestinationEntityValid(
           );
         }
         return;
+      }
+      const userSnap = await getDoc(doc(db, "users", cleanHolderId));
+      if (userSnap.exists()) {
+        const uData = userSnap.data();
+        const uRole = String(uData?.role || uData?.accountType || "").toLowerCase();
+        if (uRole === "cooperative" || uData?.isCooperative === true) {
+          return;
+        }
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.message.startsWith("Destination Entity Error")) throw err;
@@ -378,7 +512,28 @@ export async function isAuthorizedForCertificateOperation(
     }
   }
 
-  // 2. Check admins/{userId} collection (recognized by firestore.rules)
+  // 2. Server-side check via Admin SDK when running on server
+  if (typeof window === "undefined") {
+    try {
+      const { getCooperativeActorInfo } = await import("@/lib/serverCooperativeAuth");
+      const actorInfo = await getCooperativeActorInfo(cleanUserId);
+      if (actorInfo.isAdmin) return true;
+
+      const { firebaseAdminDb } = await import("@/lib/firebaseAdmin");
+      const userSnap = await firebaseAdminDb.collection("users").doc(cleanUserId).get();
+      if (userSnap.exists && userSnap.data()?.isCertificateAuthority === true) {
+        return true;
+      }
+
+      if (operation === "read_internal" && (actorInfo.isCooperative || actorInfo.cooperativeOrgIds.length > 0)) {
+        return true;
+      }
+    } catch {
+      // Continue to client fallback checks
+    }
+  }
+
+  // 3. Check admins/{userId} collection (recognized by firestore.rules)
   try {
     const adminSnap = await getDoc(doc(db, "admins", cleanUserId));
     if (adminSnap.exists()) {
@@ -388,7 +543,7 @@ export async function isAuthorizedForCertificateOperation(
     // Continue to next check
   }
 
-  // 3. Check users/{userId} document for 'admin' role or certificate authority capability
+  // 4. Check users/{userId} document for 'admin' role or certificate authority capability
   try {
     const userSnap = await getDoc(doc(db, "users", cleanUserId));
     if (userSnap.exists()) {
@@ -407,11 +562,15 @@ export async function isAuthorizedForCertificateOperation(
     // Continue
   }
 
-  // 4. Check cooperative_profiles for read_internal
+  // 5. Check cooperative_profiles for read_internal
   if (operation === "read_internal") {
     try {
       const coopSnap = await getDoc(doc(db, "cooperative_profiles", cleanUserId));
       if (coopSnap.exists() && coopSnap.data()?.status === "active") {
+        return true;
+      }
+      const altCoopSnap = await getDoc(doc(db, "cooperative_profiles", `coop_usr_${cleanUserId}`));
+      if (altCoopSnap.exists() && altCoopSnap.data()?.status === "active") {
         return true;
       }
     } catch {

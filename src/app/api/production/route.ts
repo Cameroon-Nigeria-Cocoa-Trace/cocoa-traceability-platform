@@ -9,6 +9,11 @@ import {
   AuthenticatedUser,
 } from "@/lib/authServer";
 import {
+  isCooperativeAuthorizedForFarm,
+  getAffiliatedFarmIds,
+  getCooperativeActorInfo,
+} from "@/lib/serverCooperativeAuth";
+import {
   validateProductionInput,
   CreateProductionRecordInput,
   UpdateProductionRecordInput,
@@ -51,88 +56,12 @@ async function assertFarmOwnership(
 
   const farm = farmSnap.data() as JsonObject;
 
-  if (farm?.farmerId === user.userId) {
+  if (
+    farm?.farmerId === user.userId ||
+    (await isPlatformAdmin(user.userId)) ||
+    (await isCooperativeAuthorizedForFarm(user.userId, { ...farm, farmId: farmSnap.id }))
+  ) {
     return;
-  }
-
-  if (await isPlatformAdmin(user.userId)) {
-    return;
-  }
-
-  try {
-    if (
-      farm.cooperativeUserId === user.userId ||
-      farm.cooperativeOrgId === user.userId ||
-      (typeof farm.cooperativeOrgId === "string" && farm.cooperativeOrgId.includes(user.userId))
-    ) {
-      return;
-    }
-
-    const userSnap = await firebaseAdminDb.collection("users").doc(user.userId).get();
-    if (userSnap.exists) {
-      const uData = userSnap.data();
-      const role = uData?.role || uData?.accountType;
-      const coopOrgId = uData?.cooperativeOrgId || uData?.cooperativeId;
-
-      if (role === "cooperative" || uData?.isCooperative) {
-        if (
-          (coopOrgId && (farm.cooperativeOrgId === coopOrgId || farm.cooperativeUserId === user.userId)) ||
-          farm.cooperativeUserId === user.userId
-        ) {
-          return;
-        }
-
-        const assocKey1 = `${farm.farmerId}_${user.userId}`;
-        const assocKey2 = coopOrgId ? `${farm.farmerId}_${coopOrgId}` : null;
-
-        const assocSnap1 = await firebaseAdminDb.collection("farmerCooperativeAssociations").doc(assocKey1).get();
-        if (assocSnap1.exists && assocSnap1.data()?.status === "active") {
-          return;
-        }
-
-        if (assocKey2) {
-          const assocSnap2 = await firebaseAdminDb.collection("farmerCooperativeAssociations").doc(assocKey2).get();
-          if (assocSnap2.exists && assocSnap2.data()?.status === "active") {
-            return;
-          }
-        }
-
-        const queryAssoc = await firebaseAdminDb
-          .collection("farmerCooperativeAssociations")
-          .where("farmerId", "==", farm.farmerId)
-          .where("status", "==", "active")
-          .get();
-
-        for (const docSnap of queryAssoc.docs) {
-          const assocData = docSnap.data();
-          if (
-            assocData.cooperativeUserId === user.userId ||
-            assocData.cooperativeOrgId === user.userId ||
-            (coopOrgId && assocData.cooperativeOrgId === coopOrgId)
-          ) {
-            return;
-          }
-        }
-
-        const memSnap = await firebaseAdminDb
-          .collection("cooperative_memberships")
-          .where("farmerId", "==", farm.farmerId)
-          .where("status", "==", "active")
-          .get();
-
-        for (const docSnap of memSnap.docs) {
-          const memData = docSnap.data();
-          if (
-            (coopOrgId && memData.cooperativeOrgId === coopOrgId) ||
-            memData.cooperativeOrgId === user.userId
-          ) {
-            return;
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.warn("Cooperative farm ownership check notice:", err);
   }
 
   throw new Error(
@@ -457,11 +386,6 @@ export async function GET(req: NextRequest) {
     const farmId = searchParams.get("farmId")?.trim();
 
     if (!farmId) {
-      const {
-        getAffiliatedFarmIds,
-        getCooperativeActorInfo,
-      } = await import("@/lib/serverCooperativeAuth");
-
       const targetFarmIds = new Set<string>();
       const userFarmsSnap = await firebaseAdminDb
         .collection("farms")

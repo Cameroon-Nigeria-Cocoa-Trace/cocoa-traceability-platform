@@ -14,8 +14,9 @@ import {
   Lock,
   Phone,
   ArrowRight,
+  ShieldCheck,
 } from "lucide-react";
-import { doc, getDoc } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, limit, query, where } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
 
 export default function LoginPage() {
@@ -33,13 +34,18 @@ function LoginContent() {
 
   const {
     user,
+    userRole,
+    isAdmin,
+    needsOnboarding,
+    onboardingChecked,
     loginWithGoogle,
     loginWithEmail,
     logout,
     farms,
   } = useFirebase();
 
-  // Identifier Type: "email" | "phone"
+  // Legacy Credential Sign-In state
+  const [showLegacyCredentials, setShowLegacyCredentials] = useState(false);
   const [identifierType, setIdentifierType] = useState<"email" | "phone">("email");
 
   // Form states
@@ -115,32 +121,85 @@ function LoginContent() {
   };
 
   const resolvePostLoginDestination = async (fallback: string | null): Promise<string> => {
-    if (fallback) return fallback;
-    if (auth.currentUser) {
-      try {
-        const uDoc = await getDoc(doc(db, "users", auth.currentUser.uid));
-        if (uDoc.exists()) {
-          const d = uDoc.data();
-          const r = d.role || d.accountType;
-          if (r === "admin") return "/dashboard/admin";
-          if (r === "warehouse") return "/dashboard/warehouse";
-          if (r === "agent") return "/dashboard/agent";
-          if (r === "cooperative") return "/dashboard/cooperative";
-          if (r === "farmer" || r === "buyer") return "/dashboard";
-        }
-        const adminSnap = await getDoc(doc(db, "admins", auth.currentUser.uid));
-        if (adminSnap.exists()) {
-          return "/dashboard/admin";
-        }
-        const coopSnap = await getDoc(doc(db, "cooperative_profiles", `coop_usr_${auth.currentUser.uid}`));
-        if (coopSnap.exists()) {
-          return "/dashboard/cooperative";
-        }
-      } catch {
-        // Continue
-      }
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      return "/get-started?onboarding=required";
     }
-    return "/dashboard";
+
+    const uid = currentUser.uid;
+    try {
+      const [uDoc, adminSnap, coopDirectSnap, agentDirectSnap, whSnap, farmSnap] = await Promise.all([
+        getDoc(doc(db, "users", uid)),
+        getDoc(doc(db, "admins", uid)).catch(() => null),
+        getDoc(doc(db, "cooperative_profiles", `coop_usr_${uid}`)).catch(() => null),
+        getDoc(doc(db, "agent_profiles", `agt_usr_${uid}`)).catch(() => null),
+        getDocs(query(collection(db, "warehouse_facilities"), where("managerUserId", "==", uid), limit(1))).catch(() => null),
+        getDocs(query(collection(db, "farms"), where("farmerId", "==", uid), limit(1))).catch(() => null),
+      ]);
+
+      let hasCoop = Boolean(coopDirectSnap && coopDirectSnap.exists());
+      if (!hasCoop) {
+        const coopQuerySnap = await getDocs(
+          query(collection(db, "cooperative_profiles"), where("userId", "==", uid), limit(1))
+        ).catch(() => null);
+        hasCoop = Boolean(coopQuerySnap && !coopQuerySnap.empty);
+      }
+
+      let hasAgent = Boolean(agentDirectSnap && agentDirectSnap.exists());
+      if (!hasAgent) {
+        const agentQuerySnap = await getDocs(
+          query(collection(db, "agent_profiles"), where("userId", "==", uid), limit(1))
+        ).catch(() => null);
+        hasAgent = Boolean(agentQuerySnap && !agentQuerySnap.empty);
+      }
+
+      const hasAdmin = Boolean(adminSnap && adminSnap.exists());
+      const hasWarehouse = Boolean(whSnap && !whSnap.empty);
+      const hasFarm = Boolean(farmSnap && !farmSnap.empty);
+
+      if (uDoc.exists()) {
+        const d = uDoc.data();
+        const r = (d.role || d.accountType) as string | undefined;
+
+        const hasTrustedRoleRecord = Boolean(
+          hasAdmin || hasCoop || hasAgent || hasWarehouse || hasFarm || d.cooperativeUserId || d.cooperativeOrgId
+        );
+
+        let isOnboarded = false;
+        if (d.onboardingCompleted === true) {
+          isOnboarded = true;
+        } else if (d.onboardingCompleted === false) {
+          isOnboarded = hasTrustedRoleRecord;
+        } else if (r === "admin" || r === "cooperative" || r === "agent" || r === "warehouse" || r === "buyer") {
+          isOnboarded = true;
+        } else if (r === "farmer") {
+          isOnboarded = Boolean(hasFarm || d.cooperativeUserId || d.cooperativeOrgId);
+        }
+
+        if (!isOnboarded) {
+          if (fallback && !fallback.startsWith("/dashboard")) return fallback;
+          return "/get-started?onboarding=required";
+        }
+
+        if (fallback) return fallback;
+        if (r === "admin" || (!r && hasAdmin)) return "/dashboard/admin";
+        if (r === "warehouse" || hasWarehouse) return "/dashboard/warehouse";
+        if (r === "agent" || hasAgent) return "/dashboard/agent";
+        if (r === "cooperative" || hasCoop) return "/dashboard/cooperative";
+        if (r === "farmer" || r === "buyer") return "/dashboard";
+      }
+
+      if (hasAdmin) return fallback || "/dashboard/admin";
+      if (hasWarehouse) return fallback || "/dashboard/warehouse";
+      if (hasAgent) return fallback || "/dashboard/agent";
+      if (hasCoop) return fallback || "/dashboard/cooperative";
+      if (hasFarm) return fallback || "/dashboard";
+    } catch {
+      // Fallback to onboarding when profile check fails for an unknown account
+    }
+
+    if (fallback && !fallback.startsWith("/dashboard")) return fallback;
+    return "/get-started?onboarding=required";
   };
 
   const handleGoogleLogin = async () => {
@@ -149,8 +208,12 @@ function LoginContent() {
       setError(null);
       setErrorDetails(null);
       await loginWithGoogle();
-      setSuccess("Connected with Google successfully!");
       const target = await resolvePostLoginDestination(redirectUrl);
+      if (target.startsWith("/get-started")) {
+        setSuccess("Google account connected! Redirecting to select your role and complete onboarding...");
+      } else {
+        setSuccess("Connected with Google successfully!");
+      }
       setTimeout(() => {
         router.push(target);
       }, 500);
@@ -272,18 +335,55 @@ function LoginContent() {
                   </div>
                   <div className="rounded-xl bg-white p-2.5 border border-[#edf1ea] text-center">
                     <p className="text-[10px] text-[#57655d]">Account Status</p>
-                    <p className="text-sm font-bold text-[#2d6130]">Active</p>
+                    <p className={`text-sm font-bold ${needsOnboarding ? "text-amber-700" : "text-[#2d6130]"}`}>
+                      {!onboardingChecked ? "Checking..." : needsOnboarding ? "Setup Required" : "Active"}
+                    </p>
                   </div>
                 </div>
               </div>
 
+              {onboardingChecked && needsOnboarding && (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
+                  <p className="font-bold flex items-center gap-1.5">
+                    <ShieldCheck size={14} className="text-amber-700 shrink-0" />
+                    Complete Your Onboarding
+                  </p>
+                  <p className="mt-1 text-[11px] text-amber-800 leading-relaxed">
+                    Please select your supply chain role and fill out the registration form before accessing your dashboard.
+                  </p>
+                </div>
+              )}
+
               <div className="space-y-2">
-                <Link
-                  href="/dashboard"
-                  className="w-full flex items-center justify-center gap-2 rounded-full bg-[#0b3528] px-5 py-3 text-xs font-bold text-white shadow-sm transition hover:bg-[#144737]"
-                >
-                  Go to Dashboard <ArrowRight size={14} />
-                </Link>
+                {!onboardingChecked ? (
+                  <div className="w-full flex items-center justify-center rounded-full bg-[#edf1ea] px-5 py-3 text-xs font-bold text-[#57655d]">
+                    Checking Account Status...
+                  </div>
+                ) : needsOnboarding ? (
+                  <Link
+                    href="/get-started?onboarding=required"
+                    className="w-full flex items-center justify-center gap-2 rounded-full bg-[#0b3528] px-5 py-3 text-xs font-bold text-white shadow-sm transition hover:bg-[#144737]"
+                  >
+                    Complete Role Onboarding <ArrowRight size={14} />
+                  </Link>
+                ) : (
+                  <Link
+                    href={
+                      isAdmin || userRole === "admin"
+                        ? "/dashboard/admin"
+                        : userRole === "warehouse"
+                        ? "/dashboard/warehouse"
+                        : userRole === "agent"
+                        ? "/dashboard/agent"
+                        : userRole === "cooperative"
+                        ? "/dashboard/cooperative"
+                        : "/dashboard"
+                    }
+                    className="w-full flex items-center justify-center gap-2 rounded-full bg-[#0b3528] px-5 py-3 text-xs font-bold text-white shadow-sm transition hover:bg-[#144737]"
+                  >
+                    Go to Dashboard <ArrowRight size={14} />
+                  </Link>
+                )}
                 <button
                   type="button"
                   onClick={() => logout()}
@@ -300,46 +400,12 @@ function LoginContent() {
           ) : (
             /* Sign In Form */
             <div className="mt-6 space-y-4">
-              {/* Identifier Type Switcher */}
-              <div className="flex rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] p-1.5 shadow-inner">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIdentifierType("email");
-                    setIdentifier("");
-                    setError(null);
-                  }}
-                  className={`flex-1 rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
-                    identifierType === "email"
-                      ? "bg-white text-[#10251d] shadow-sm ring-1 ring-black/5"
-                      : "text-[#57655d] hover:text-[#10251d]"
-                  }`}
-                >
-                  Email Address
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIdentifierType("phone");
-                    setIdentifier("");
-                    setError(null);
-                  }}
-                  className={`flex-1 rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
-                    identifierType === "phone"
-                      ? "bg-white text-[#10251d] shadow-sm ring-1 ring-black/5"
-                      : "text-[#57655d] hover:text-[#10251d]"
-                  }`}
-                >
-                  Phone Number
-                </button>
-              </div>
-
-              {/* Google OAuth Button */}
+              {/* Google OAuth Primary Button */}
               <button
                 type="button"
                 onClick={handleGoogleLogin}
                 disabled={loading}
-                className="w-full flex items-center justify-center gap-3 rounded-2xl border border-[#dfe7d8] bg-white px-4 py-3 text-xs font-bold text-[#10251d] shadow-sm transition hover:bg-[#f7f8f3] disabled:opacity-50 cursor-pointer"
+                className="w-full flex items-center justify-center gap-3 rounded-2xl border border-[#dfe7d8] bg-white px-4 py-3.5 text-xs font-bold text-[#10251d] shadow-sm transition hover:bg-[#f7f8f3] disabled:opacity-50 cursor-pointer"
               >
                 <svg className="h-4 w-4" viewBox="0 0 24 24">
                   <path
@@ -359,74 +425,121 @@ function LoginContent() {
                     d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
                   />
                 </svg>
-                Continue with Google
+                {loading ? "Connecting..." : "Continue with Google"}
               </button>
 
-              <div className="relative my-3 flex items-center justify-center">
-                <div className="h-px w-full bg-[#dfe7d8]" />
-                <span className="absolute bg-white px-2 text-[0.68rem] uppercase font-bold text-[#6f7e73]">
-                  Or with credentials
-                </span>
+              <p className="text-center text-[11px] text-[#57655d] leading-relaxed">
+                New users will be guided through role selection and onboarding after signing in with Google.
+              </p>
+
+              <div className="border-t border-[#edf1ea] pt-4 text-center">
+                <button
+                  type="button"
+                  onClick={() => setShowLegacyCredentials((prev) => !prev)}
+                  className="text-xs font-semibold text-[#57655d] hover:text-[#10251d] underline cursor-pointer"
+                >
+                  {showLegacyCredentials
+                    ? "Hide email/phone sign-in"
+                    : "Existing user? Sign in with email or phone credentials"}
+                </button>
               </div>
 
-              {/* Login Form */}
-              <form onSubmit={handleAuth} className="space-y-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-[#48574c]">
-                    {identifierType === "email" ? "Email Address *" : "Phone Number *"}
-                  </label>
-                  <div className="relative">
-                    {identifierType === "email" ? (
-                      <Mail size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
-                    ) : (
-                      <Phone size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
-                    )}
-                    <input
-                      type={identifierType === "email" ? "email" : "tel"}
-                      required
-                      value={identifier}
-                      onChange={(e) => setIdentifier(e.target.value)}
-                      placeholder={identifierType === "email" ? "farmer@cocoatrace.cm" : "+237 600 000 000"}
-                      className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] py-2.5 pl-9 pr-3 text-xs text-[#10251d] outline-none transition focus:bg-white focus:border-[#2d6130]"
-                    />
+              {showLegacyCredentials && (
+                <div className="space-y-4 rounded-2xl border border-[#edf1ea] bg-[#fafcf9] p-4">
+                  {/* Identifier Type Switcher */}
+                  <div className="flex rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] p-1.5 shadow-inner">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIdentifierType("email");
+                        setIdentifier("");
+                        setError(null);
+                      }}
+                      className={`flex-1 rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
+                        identifierType === "email"
+                          ? "bg-white text-[#10251d] shadow-sm ring-1 ring-black/5"
+                          : "text-[#57655d] hover:text-[#10251d]"
+                      }`}
+                    >
+                      Email Address
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIdentifierType("phone");
+                        setIdentifier("");
+                        setError(null);
+                      }}
+                      className={`flex-1 rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
+                        identifierType === "phone"
+                          ? "bg-white text-[#10251d] shadow-sm ring-1 ring-black/5"
+                          : "text-[#57655d] hover:text-[#10251d]"
+                      }`}
+                    >
+                      Phone Number
+                    </button>
                   </div>
-                </div>
 
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-[#48574c]">
-                    Password *
-                  </label>
-                  <div className="relative">
-                    <Lock size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
-                    <input
-                      type="password"
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••"
-                      className="w-full rounded-2xl border border-[#dfe7d8] bg-[#f7f8f3] py-2.5 pl-9 pr-3 text-xs text-[#10251d] outline-none transition focus:bg-white focus:border-[#2d6130]"
-                    />
-                  </div>
-                </div>
+                  {/* Login Form */}
+                  <form onSubmit={handleAuth} className="space-y-3">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-[#48574c]">
+                        {identifierType === "email" ? "Email Address *" : "Phone Number *"}
+                      </label>
+                      <div className="relative">
+                        {identifierType === "email" ? (
+                          <Mail size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
+                        ) : (
+                          <Phone size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
+                        )}
+                        <input
+                          type={identifierType === "email" ? "email" : "tel"}
+                          required
+                          value={identifier}
+                          onChange={(e) => setIdentifier(e.target.value)}
+                          placeholder={identifierType === "email" ? "farmer@cocoatrace.cm" : "+237 600 000 000"}
+                          className="w-full rounded-2xl border border-[#dfe7d8] bg-white py-2.5 pl-9 pr-3 text-xs text-[#10251d] outline-none transition focus:border-[#2d6130]"
+                        />
+                      </div>
+                    </div>
 
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full flex items-center justify-center gap-2 rounded-full bg-[#0b3528] py-3 text-xs font-bold text-white shadow-sm transition hover:bg-[#144737] disabled:opacity-50 cursor-pointer mt-2"
-                >
-                  <LogIn size={15} />
-                  {loading ? "Signing In..." : "Sign In"}
-                </button>
-              </form>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-[#48574c]">
+                        Password *
+                      </label>
+                      <div className="relative">
+                        <Lock size={14} className="absolute left-3.5 top-3.5 text-[#57655d]" />
+                        <input
+                          type="password"
+                          required
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="••••••••"
+                          className="w-full rounded-2xl border border-[#dfe7d8] bg-white py-2.5 pl-9 pr-3 text-xs text-[#10251d] outline-none transition focus:border-[#2d6130]"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="w-full flex items-center justify-center gap-2 rounded-full bg-[#0b3528] py-3 text-xs font-bold text-white shadow-sm transition hover:bg-[#144737] disabled:opacity-50 cursor-pointer mt-2"
+                    >
+                      <LogIn size={15} />
+                      {loading ? "Signing In..." : "Sign In"}
+                    </button>
+                  </form>
+                </div>
+              )}
 
               {/* Redirect to Get Started */}
-              <div className="mt-6 border-t border-[#edf1ea] pt-4 text-center text-xs text-[#57655d]">
-                Don&apos;t have an account?{" "}
+              <div className="mt-4 border-t border-[#edf1ea] pt-4 text-center text-xs text-[#57655d]">
+                Want to explore roles first?{" "}
                 <Link
                   href="/get-started"
                   className="font-bold text-[#2d6130] underline hover:text-[#10251d]"
                 >
-                  Sign up here
+                  Choose your role
                 </Link>
               </div>
             </div>

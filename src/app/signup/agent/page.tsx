@@ -11,9 +11,7 @@ import {
   Truck,
   ShieldCheck,
   Building2,
-  Mail,
   Lock,
-  Phone,
   AlertCircle,
   CheckCircle2,
   ArrowRight,
@@ -31,13 +29,10 @@ const CORRIDORS = [
 
 export default function AgentSignupPage() {
   const router = useRouter();
-  const { signUpWithEmail, user } = useFirebase();
+  const { loginWithGoogle, user, loading: authLoading, setUserRole, refreshUserProfile, logout } = useFirebase();
 
   // Account Type: Personal LBA vs Organizational Agency
   const [accountType, setAccountType] = useState<AgentAccountType>("organizational");
-
-  // Credential Type: "email" | "phone"
-  const [credentialType, setCredentialType] = useState<"email" | "phone">("email");
 
   // Organization Information (Organizational mode)
   const [agencyName, setAgencyName] = useState("");
@@ -48,20 +43,17 @@ export default function AgentSignupPage() {
   const [agencyEmail, setAgencyEmail] = useState("");
 
   // Agent Representative / Personal Officer
-  const [fullName, setFullName] = useState("");
+  const [fullNameInput, setFullName] = useState<string | null>(null);
+  const fullName = fullNameInput ?? (user?.displayName || "");
   const [role, setRole] = useState<AgentRole>("licensed_buying_agent");
   const [licenseNumber, setLicenseNumber] = useState("");
   const [primaryCorridor, setPrimaryCorridor] = useState(CORRIDORS[0]);
   const [customCorridor, setCustomCorridor] = useState("");
   const [phone, setPhone] = useState("");
 
-  // Login & Security Credentials
-  const [identifier, setIdentifier] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-
   // UI state
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -105,30 +97,10 @@ export default function AgentSignupPage() {
       return;
     }
 
-    const cleanIdentifier = identifier.trim();
-    if (!cleanIdentifier) {
-      setError(credentialType === "email" ? "Email address is required." : "Phone number is required.");
+    const authUser = user || auth.currentUser;
+    if (!authUser) {
+      setError("Please connect your Google account first to complete Buying Agent onboarding.");
       return;
-    }
-
-    if (password.length < 6) {
-      setError("Password must be at least 6 characters.");
-      return;
-    }
-
-    if (password !== confirmPassword) {
-      setError("Passwords do not match.");
-      return;
-    }
-
-    let authEmail = cleanIdentifier;
-    if (credentialType === "phone") {
-      const cleanPhoneDigits = cleanIdentifier.replace(/\D/g, "");
-      if (cleanPhoneDigits.length < 8) {
-        setError("Please enter a valid phone number (at least 8 digits).");
-        return;
-      }
-      authEmail = `phone_${cleanPhoneDigits}@phone.tracetrade.cm`;
     }
 
     try {
@@ -139,20 +111,10 @@ export default function AgentSignupPage() {
         localStorage.setItem("cocoatrace_pending_role", "agent");
       }
 
-      // 1. Create Firebase Auth account if not currently signed in
-      let authUser = user;
-      if (!authUser) {
-        await signUpWithEmail(authEmail, password, fullName.trim());
-        authUser = auth.currentUser;
-      }
-
-      if (!authUser) {
-        throw new Error("Failed to authenticate user account.");
-      }
-
       const orgId = `org_agt_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
       const agentId = `agt_usr_${authUser.uid}`;
       const now = new Date().toISOString();
+      const accountEmail = authUser.email || agencyEmail.trim() || `${authUser.uid}@tracetrade.cm`;
 
       const orgData = {
         id: orgId,
@@ -163,7 +125,7 @@ export default function AgentSignupPage() {
           accountType === "personal"
             ? `${effectiveCorridor} Hub`
             : headquartersAddress.trim() || "Ikom Cocoa Terminal, Cross River State",
-        contactEmail: credentialType === "email" ? cleanIdentifier : agencyEmail.trim() || `${authUser.uid}@tracetrade.cm`,
+        contactEmail: accountEmail,
         contactPhone: phone.trim() || agencyPhone.trim() || "+234 800 000 0000",
         operatingCorridors: [effectiveCorridor],
         status: "active",
@@ -176,8 +138,8 @@ export default function AgentSignupPage() {
         id: agentId,
         userId: authUser.uid,
         fullName: fullName.trim(),
-        email: credentialType === "email" ? cleanIdentifier : `${authUser.uid}@tracetrade.cm`,
-        phone: phone.trim() || cleanIdentifier,
+        email: accountEmail,
+        phone: phone.trim() || agencyPhone.trim() || "+234 800 000 0000",
         accountType,
         agencyId: orgId,
         agencyName: effectiveAgencyName,
@@ -192,10 +154,11 @@ export default function AgentSignupPage() {
       const userData = {
         id: authUser.uid,
         displayName: fullName.trim(),
-        email: authUser.email || cleanIdentifier,
-        phone: phone.trim() || cleanIdentifier,
+        email: accountEmail,
+        phone: phone.trim() || agencyPhone.trim() || "+234 800 000 0000",
         role: "agent",
         accountType: "agent",
+        onboardingCompleted: true,
         agencyId: orgId,
         agencyName: effectiveAgencyName,
         agentRole: role,
@@ -244,14 +207,16 @@ export default function AgentSignupPage() {
         console.warn("Agent API proxy sync notice:", apiErr);
       }
 
+      setUserRole("agent");
       if (typeof window !== "undefined") {
         localStorage.setItem("cocoatrace_user_role", "agent");
       }
+      await refreshUserProfile();
 
       setSuccess("Buying Agent registration completed successfully! Redirecting to Agent Dashboard...");
       setTimeout(() => {
         router.push("/dashboard/agent");
-      }, 1200);
+      }, 900);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes("auth/email-already-in-use")) {
@@ -522,101 +487,78 @@ export default function AgentSignupPage() {
             </div>
           </div>
 
-          {/* Section 3: Login & Security Credentials */}
+          {/* Section 3: Account Verification */}
           <div>
             <div className="flex items-center gap-2 border-b border-[#edf1ea] pb-3 mb-5">
               <Lock size={20} className="text-[#2d6130]" />
-              <h2 className="text-lg font-bold text-[#10251d]">Login &amp; Security Credentials</h2>
+              <h2 className="text-lg font-bold text-[#10251d]">Account Verification</h2>
             </div>
 
-            <div className="space-y-4 text-xs">
-              {/* Credential Type Switcher */}
-              <div className="flex rounded-xl border border-[#dfe7d8] bg-[#f7f8f3] p-1.5 max-w-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCredentialType("email");
-                    setIdentifier("");
-                  }}
-                  className={`flex-1 rounded-lg py-2 text-xs font-bold transition-all cursor-pointer ${
-                    credentialType === "email"
-                      ? "bg-white text-[#10251d] shadow-sm ring-1 ring-black/5"
-                      : "text-[#57655d] hover:text-[#10251d]"
-                  }`}
-                >
-                  Email Address
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCredentialType("phone");
-                    setIdentifier("");
-                  }}
-                  className={`flex-1 rounded-lg py-2 text-xs font-bold transition-all cursor-pointer ${
-                    credentialType === "phone"
-                      ? "bg-white text-[#10251d] shadow-sm ring-1 ring-black/5"
-                      : "text-[#57655d] hover:text-[#10251d]"
-                  }`}
-                >
-                  Phone Number
-                </button>
+            {authLoading ? (
+              <div className="rounded-2xl border border-[#edf1ea] bg-[#fafcf9] p-5 text-xs text-[#57655d]">
+                Verifying your signed-in account...
               </div>
-
-              <div>
-                <label className="block font-semibold text-[#10251d] mb-1">
-                  {credentialType === "email" ? "Email Address" : "Phone Number"} <span className="text-red-500">*</span>
-                </label>
-                <div className="relative">
-                  {credentialType === "email" ? (
-                    <Mail size={15} className="absolute left-3.5 top-3.5 text-[#57655d]" />
-                  ) : (
-                    <Phone size={15} className="absolute left-3.5 top-3.5 text-[#57655d]" />
-                  )}
-                  <input
-                    type={credentialType === "email" ? "email" : "tel"}
-                    required
-                    placeholder={
-                      credentialType === "email"
-                        ? "e.g. bassey.ekpeyong@crb-commodities.ng"
-                        : "e.g. +234 802 334 5566"
-                    }
-                    value={identifier}
-                    onChange={(e) => setIdentifier(e.target.value)}
-                    className="w-full rounded-xl border border-[#dfe7d8] bg-[#f7f8f3] py-3 pl-10 pr-3 text-xs font-medium outline-none focus:bg-white focus:border-[#2d6130]"
-                  />
+            ) : user ? (
+              <div className="rounded-2xl border border-[#d2ecc8] bg-[#edf7e8] p-5 text-xs text-[#1a4936]">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <p className="font-bold text-sm text-[#10251d]">Authenticated Account Linked</p>
+                    <p className="mt-1">
+                      Signed in as <strong>{user.displayName || user.email}</strong>
+                      {user.email ? ` (${user.email})` : ""}. Your Buying Agent profile will be linked directly to this account.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => logout()}
+                    className="shrink-0 rounded-full border border-[#2d6130]/30 bg-white px-4 py-2 text-[11px] font-bold text-[#10251d] hover:bg-[#f7f8f3] cursor-pointer"
+                  >
+                    Switch Account
+                  </button>
                 </div>
               </div>
-
-              <div className="grid gap-4 sm:grid-cols-2">
+            ) : (
+              <div className="rounded-2xl border border-[#dfe7d8] bg-[#fafcf9] p-5 text-xs space-y-4">
                 <div>
-                  <label className="block font-semibold text-[#10251d] mb-1">
-                    Password <span className="text-red-500">*</span> (6+ characters)
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    placeholder="••••••••"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="w-full rounded-xl border border-[#dfe7d8] bg-[#f7f8f3] p-3 text-xs font-medium outline-none focus:border-[#2d6130]"
-                  />
+                  <p className="font-bold text-sm text-[#10251d]">Connect Your Google Account</p>
+                  <p className="mt-1 text-[#57655d]">
+                    Sign in with Google to anchor your Buying Agent profile. No separate email/phone or password setup is required.
+                  </p>
                 </div>
-
-                <div>
-                  <label className="block font-semibold text-[#10251d] mb-1">
-                    Confirm Password <span className="text-red-500">*</span>
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    placeholder="••••••••"
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    className="w-full rounded-xl border border-[#dfe7d8] bg-[#f7f8f3] p-3 text-xs font-medium outline-none focus:border-[#2d6130]"
-                  />
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={googleLoading}
+                    onClick={async () => {
+                      try {
+                        setError(null);
+                        setGoogleLoading(true);
+                        await loginWithGoogle();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : "Google authentication failed.");
+                      } finally {
+                        setGoogleLoading(false);
+                      }
+                    }}
+                    className="inline-flex items-center justify-center gap-2.5 rounded-2xl border border-[#dfe7d8] bg-white px-5 py-3 text-xs font-bold text-[#10251d] shadow-sm transition hover:bg-[#f7f8f3] disabled:opacity-50 cursor-pointer"
+                  >
+                    <svg className="h-4 w-4" viewBox="0 0 24 24">
+                      <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.8-2.4 3.65v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.14z" />
+                      <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.15C3.26 21.36 7.33 24 12 24z" />
+                      <path fill="#FBBC05" d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.13-1.55.38-2.27V6.58H1.25C.45 8.18 0 10.03 0 12s.45 3.82 1.25 5.42l4.03-3.15z" />
+                      <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z" />
+                    </svg>
+                    {googleLoading ? "Connecting Google..." : "Continue with Google"}
+                  </button>
+                  <Link
+                    href="/login?redirect=/signup/agent"
+                    className="inline-flex items-center justify-center rounded-2xl border border-[#dfe7d8] bg-white px-4 py-3 text-xs font-semibold text-[#57655d] hover:text-[#10251d]"
+                  >
+                    Sign in with existing account
+                  </Link>
                 </div>
               </div>
-            </div>
+            )}
           </div>
 
           <div className="mt-8 flex items-center justify-between border-t border-[#edf1ea] pt-6">

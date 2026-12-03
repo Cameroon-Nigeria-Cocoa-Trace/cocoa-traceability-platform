@@ -306,78 +306,120 @@ export async function initiateSellerInfoAccessPayment(
     }
 
     const listing = listingSnap.data() as MarketplaceListing;
-    
-    if (listing.sellerHolderType !== "farmer") {
-      throw new Error(
-        "State Error: Seller information payments are unavailable for this seller type until a verified contact profile is configured."
-      );
-    }
-    
-    if (!listing.lotId) {
-      throw new Error(
-        "Lookup Error: The listing has no backing cocoa lot."
-      );
-    }
+    const sellerType = (listing.sellerHolderType || "").toLowerCase();
 
-    const lotRef = firebaseAdminDb
-      .collection("cocoaLots")
-      .doc(listing.lotId);
+    if (sellerType === "farmer") {
+      if (!listing.lotId) {
+        throw new Error(
+          "Lookup Error: The listing has no backing cocoa lot."
+        );
+      }
 
-    const lotSnap = await tx.get(lotRef);
+      const lotRef = firebaseAdminDb
+        .collection("cocoaLots")
+        .doc(listing.lotId);
 
-    if (!lotSnap.exists) {
-      throw new Error(
-        "Lookup Error: The listing's cocoa lot was not found."
-      );
-    }
+      const lotSnap = await tx.get(lotRef);
 
-    const lot = lotSnap.data();
+      if (!lotSnap.exists) {
+        throw new Error(
+          "Lookup Error: The listing's cocoa lot was not found."
+        );
+      }
 
-    if (
-      lot?.originCountry !== "Cameroon" ||
-      typeof lot?.farmId !== "string" ||
-      !lot.farmId
-    ) {
-      throw new Error(
-        "Security Error: The listing does not reference a valid Cameroon-origin farm."
-      );
-    }
+      const lot = lotSnap.data();
 
-    const farmRef = firebaseAdminDb
-      .collection("farms")
-      .doc(lot.farmId);
+      if (
+        lot?.originCountry !== "Cameroon" ||
+        typeof lot?.farmId !== "string" ||
+        !lot.farmId
+      ) {
+        throw new Error(
+          "Security Error: The listing does not reference a valid Cameroon-origin farm."
+        );
+      }
 
-    const farmSnap = await tx.get(farmRef);
+      const farmRef = firebaseAdminDb
+        .collection("farms")
+        .doc(lot.farmId);
 
-    if (!farmSnap.exists) {
-      throw new Error(
-        "Lookup Error: The registered origin farm was not found."
-      );
-    }
+      const farmSnap = await tx.get(farmRef);
 
-    const farm = farmSnap.data();
+      if (!farmSnap.exists) {
+        throw new Error(
+          "Lookup Error: The registered origin farm was not found."
+        );
+      }
 
-    if (
-      typeof farm?.farmerId !== "string" ||
-      farm.farmerId !== listing.sellerHolderId
-    ) {
-      throw new Error(
-        "Security Error: The listing seller does not match the farm owner."
-      );
-    }
+      const farm = farmSnap.data();
 
-    const hasPhone =
-      typeof farm.farmerPhone === "string" &&
-      farm.farmerPhone.trim().length > 0;
+      if (
+        typeof farm?.farmerId !== "string" ||
+        farm.farmerId !== listing.sellerHolderId
+      ) {
+        throw new Error(
+          "Security Error: The listing seller does not match the farm owner."
+        );
+      }
 
-    const hasEmail =
-      typeof farm.farmerEmail === "string" &&
-      farm.farmerEmail.trim().length > 0;
+      const hasPhone =
+        typeof farm.farmerPhone === "string" &&
+        farm.farmerPhone.trim().length > 0;
 
-    if (!hasPhone && !hasEmail) {
-      throw new Error(
-        "Lookup Error: The registered farm has no usable seller contact details."
-      );
+      const hasEmail =
+        typeof farm.farmerEmail === "string" &&
+        farm.farmerEmail.trim().length > 0;
+
+      if (!hasPhone && !hasEmail) {
+        throw new Error(
+          "Lookup Error: The registered farm has no usable seller contact details."
+        );
+      }
+    } else {
+      // Cooperative, agent, or warehouse sellers: verify contact details on org/user/profile/lot farm
+      const [coopSnap, coopOrgSnap, userSnap, profSnap] = await Promise.all([
+        tx.get(firebaseAdminDb.collection("cooperatives").doc(listing.sellerHolderId)),
+        tx.get(firebaseAdminDb.collection("cooperative_organizations").doc(listing.sellerHolderId)),
+        tx.get(firebaseAdminDb.collection("users").doc(listing.sellerHolderId)),
+        tx.get(firebaseAdminDb.collection("cooperative_profiles").doc(listing.sellerHolderId)),
+      ]);
+
+      const checkContact = (d: Record<string, unknown> | undefined | null): boolean => {
+        if (!d) return false;
+        const phone = String(d.contactPhone || d.phone || d.phoneNumber || d.farmerPhone || "").trim();
+        const email = String(d.contactEmail || d.email || d.farmerEmail || "").trim();
+        return phone.length > 0 || email.length > 0;
+      };
+
+      let hasSellerContact =
+        (coopSnap.exists && checkContact(coopSnap.data())) ||
+        (coopOrgSnap.exists && checkContact(coopOrgSnap.data())) ||
+        (userSnap.exists && checkContact(userSnap.data())) ||
+        (profSnap.exists && checkContact(profSnap.data()));
+
+      if (!hasSellerContact && listing.lotId) {
+        const lotSnap = await tx.get(firebaseAdminDb.collection("cocoaLots").doc(listing.lotId));
+        const lotData = lotSnap.exists ? lotSnap.data() : null;
+        if (lotData && typeof lotData.farmId === "string" && lotData.farmId) {
+          const farmSnap = await tx.get(firebaseAdminDb.collection("farms").doc(lotData.farmId));
+          if (farmSnap.exists) {
+            hasSellerContact = checkContact(farmSnap.data());
+          }
+        }
+      }
+
+      if (!hasSellerContact && listing.createdByUid && listing.createdByUid !== listing.sellerHolderId) {
+        const creatorSnap = await tx.get(firebaseAdminDb.collection("users").doc(listing.createdByUid));
+        if (creatorSnap.exists) {
+          hasSellerContact = checkContact(creatorSnap.data());
+        }
+      }
+
+      if (!hasSellerContact) {
+        throw new Error(
+          "Lookup Error: The seller profile has no usable contact details."
+        );
+      }
     }
 
     // Invariant 1: Listing must be strictly "available"

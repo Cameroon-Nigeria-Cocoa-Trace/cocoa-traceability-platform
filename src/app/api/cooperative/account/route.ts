@@ -59,6 +59,7 @@ export async function POST(req: NextRequest) {
         phone: profile.phone,
         role: "cooperative",
         accountType: "cooperative",
+        onboardingCompleted: true,
         cooperativeOrgId: profile.cooperativeOrgId,
         cooperativeOrgName: profile.cooperativeOrgName,
         cooperativeRole: profile.role,

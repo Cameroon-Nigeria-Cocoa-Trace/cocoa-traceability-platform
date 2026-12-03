@@ -40,6 +40,8 @@ import { SignatureFieldState, SignaturePadField } from "./SignaturePadField";
 interface PurchaseOrderPipelineViewProps {
   orders: PurchaseOrderBundle[];
   currentUserId: string;
+  managedBuyerIds?: string[];
+  managedSellerIds?: string[];
   currentUserName?: string;
   loading: boolean;
   error: string | null;
@@ -91,12 +93,22 @@ const STATUS_META: Record<
 export function PurchaseOrderPipelineView({
   orders,
   currentUserId,
+  managedBuyerIds = [],
+  managedSellerIds = [],
   currentUserName = "",
   loading,
   error,
   getAuthToken,
   onRefresh,
 }: PurchaseOrderPipelineViewProps) {
+  const buyerIdSet = useMemo(
+    () => new Set([currentUserId, ...managedBuyerIds].filter(Boolean)),
+    [currentUserId, managedBuyerIds]
+  );
+  const sellerIdSet = useMemo(
+    () => new Set([currentUserId, ...managedSellerIds].filter(Boolean)),
+    [currentUserId, managedSellerIds]
+  );
   const [roleFilter, setRoleFilter] = useState<"all" | "buyer" | "seller">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [busyPdfKey, setBusyPdfKey] = useState<string | null>(null);
@@ -140,8 +152,8 @@ export function PurchaseOrderPipelineView({
   const filteredOrders = useMemo(() => {
     return orders.filter((b) => {
       const po = b.purchaseOrder;
-      if (roleFilter === "buyer" && po.buyerId !== currentUserId) return false;
-      if (roleFilter === "seller" && po.sellerId !== currentUserId) return false;
+      if (roleFilter === "buyer" && !buyerIdSet.has(po.buyerId)) return false;
+      if (roleFilter === "seller" && !sellerIdSet.has(po.sellerId)) return false;
 
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -161,7 +173,7 @@ export function PurchaseOrderPipelineView({
       }
       return true;
     });
-  }, [orders, roleFilter, searchQuery, currentUserId]);
+  }, [orders, roleFilter, searchQuery, buyerIdSet, sellerIdSet]);
 
   const uploadTradeFile = async (
     file: File,
@@ -519,11 +531,11 @@ export function PurchaseOrderPipelineView({
                 ["all", `All Orders (${orders.length})`],
                 [
                   "buyer",
-                  `As Buyer (${orders.filter((o) => o.purchaseOrder.buyerId === currentUserId).length})`,
+                  `As Buyer (${orders.filter((o) => buyerIdSet.has(o.purchaseOrder.buyerId)).length})`,
                 ],
                 [
                   "seller",
-                  `As Seller (${orders.filter((o) => o.purchaseOrder.sellerId === currentUserId).length})`,
+                  `As Seller (${orders.filter((o) => sellerIdSet.has(o.purchaseOrder.sellerId)).length})`,
                 ],
               ] as const
             ).map(([val, label]) => (
@@ -605,8 +617,8 @@ export function PurchaseOrderPipelineView({
         <div className="space-y-5">
           {filteredOrders.map((bundle) => {
             const { purchaseOrder: po, invoice, deliveryNote } = bundle;
-            const isBuyer = po.buyerId === currentUserId;
-            const isSeller = po.sellerId === currentUserId;
+            const isBuyer = buyerIdSet.has(po.buyerId);
+            const isSeller = sellerIdSet.has(po.sellerId);
             const meta = STATUS_META[po.status] || STATUS_META.po_submitted;
 
             // Stage-gated PDF unlock checks (unlocked as soon as that stage has passed / confirmed)

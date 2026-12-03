@@ -320,6 +320,7 @@ export async function POST(req: NextRequest) {
             credentialType: rawCredentialType,
             role: "farmer",
             accountType: "farmer",
+            onboardingCompleted: true,
             cooperativeOrgId: coopInfo.primaryOrgId || user.userId,
             cooperativeUserId: user.userId,
             cooperativeName: (safeInput.cooperative as string) || "Cooperative Society",
@@ -419,6 +420,33 @@ export async function POST(req: NextRequest) {
         );
       } catch (assocErr) {
         console.warn("Notice: could not auto-create cooperative association on farm registration:", assocErr);
+      }
+    } else if (!isCooperativeRegistering) {
+      // Self-registering farmer: complete onboarding and persist user profile without overwriting non-farmer roles
+      try {
+        const selfUserRef = firebaseAdminDb.collection("users").doc(user.userId);
+        const existingSnap = await selfUserRef.get();
+        const existingData = existingSnap.exists ? existingSnap.data() : undefined;
+        const existingRole = (existingData?.role || existingData?.accountType) as string | undefined;
+        const resolvedRole =
+          existingRole && existingRole !== "farmer" ? existingRole : "farmer";
+
+        await selfUserRef.set(
+          {
+            id: user.userId,
+            displayName: rawFarmerName || existingData?.displayName || "Registered Farmer",
+            email: rawEmail || existingData?.email || authEmail,
+            phone: rawPhone || existingData?.phone || "",
+            role: resolvedRole,
+            accountType: resolvedRole,
+            onboardingCompleted: true,
+            createdAt: existingData?.createdAt || nowIso,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+      } catch (userErr) {
+        console.warn("Notice: could not finalize farmer onboarding user profile:", userErr);
       }
     }
 
@@ -575,7 +603,7 @@ export async function PATCH(req: NextRequest) {
 
     const isAuthorized =
       existingFarm?.farmerId === user.userId ||
-      (await isCooperativeAuthorizedForFarm(user.userId, existingFarm || {}));
+      (await isCooperativeAuthorizedForFarm(user.userId, { ...(existingFarm || {}), farmId: farmDoc.id }));
 
     if (!isAuthorized) {
       return NextResponse.json(

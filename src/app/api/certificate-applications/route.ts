@@ -17,6 +17,7 @@ import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { isAuthorizedForCertificateOperation } from "@/lib/certificateAuthorization";
 import {
   isCooperativeAuthorizedForFarmer,
+  isCooperativeAuthorizedForFarm,
   getAffiliatedFarmerIds,
   getCooperativeActorInfo,
 } from "@/lib/serverCooperativeAuth";
@@ -115,7 +116,29 @@ export async function GET(req: NextRequest) {
     }
 
     if (lotId) {
-      if (!canReadInternal) {
+      let authorizedByLot = canReadInternal;
+      if (!authorizedByLot) {
+        const lotSnap = await firebaseAdminDb.collection("cocoaLots").doc(lotId).get();
+        if (lotSnap.exists) {
+          const lot = lotSnap.data();
+          if (lot?.createdBy === user.userId || lot?.farmerId === user.userId) {
+            authorizedByLot = true;
+          } else if (lot?.farmerId && (await isCooperativeAuthorizedForFarmer(user.userId, String(lot.farmerId)))) {
+            authorizedByLot = true;
+          } else if (typeof lot?.farmId === "string" && lot.farmId) {
+            const farmSnap = await firebaseAdminDb.collection("farms").doc(lot.farmId).get();
+            if (farmSnap.exists) {
+              const farm = farmSnap.data() || {};
+              authorizedByLot = await isCooperativeAuthorizedForFarm(user.userId, {
+                ...farm,
+                farmId: farmSnap.id,
+              });
+            }
+          }
+        }
+      }
+
+      if (!authorizedByLot) {
         return NextResponse.json(
           { success: false, error: "Authorization Error: Authority permission required to query applications by lot." },
           { status: 403 }

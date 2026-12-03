@@ -10,6 +10,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
+import {
+  isCooperativeAuthorizedForHolding,
+  isCooperativeAuthorizedForFarm,
+  isPlatformAdmin,
+} from "@/lib/serverCooperativeAuth";
 import { MarketplaceListing, SellerAccessRecord } from "@/types/traceability";
 
 async function isAuthorizedSellerForListing(
@@ -21,12 +26,23 @@ async function isAuthorizedSellerForListing(
     listing.sellerHolderId === userUid ||
     listing.createdByUid === userUid ||
     accessRecord.sellerHolderId === userUid ||
-    accessRecord.sellerId === userUid
+    accessRecord.sellerId === userUid ||
+    (await isPlatformAdmin(userUid))
   ) {
     return true;
   }
 
-  // Check if user is a cooperative managing the farm linked to this lot
+  if (
+    await isCooperativeAuthorizedForHolding(userUid, {
+      holderId: listing.sellerHolderId,
+      holderType: listing.sellerHolderType,
+      lotId: listing.lotId,
+    })
+  ) {
+    return true;
+  }
+
+  // Fallback check via lot -> farm affiliation
   if (listing.lotId) {
     try {
       const lotSnap = await firebaseAdminDb
@@ -39,12 +55,12 @@ async function isAuthorizedSellerForListing(
           .collection("farms")
           .doc(lot.farmId)
           .get();
-        const farm = farmSnap.exists ? farmSnap.data() : null;
         if (
-          farm &&
-          (farm.registeredByUid === userUid ||
-            farm.cooperativeOrgId === userUid ||
-            farm.createdBy === userUid)
+          farmSnap.exists &&
+          (await isCooperativeAuthorizedForFarm(userUid, {
+            ...(farmSnap.data() || {}),
+            farmId: farmSnap.id,
+          }))
         ) {
           return true;
         }

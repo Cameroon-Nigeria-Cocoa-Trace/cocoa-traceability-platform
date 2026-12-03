@@ -845,7 +845,10 @@ export async function createMarketplaceListing(
     }
 
     if (!isAdmin && actorUid !== sellerHolderId) {
-      const authorizedForFarm = await isCooperativeAuthorizedForFarm(actorUid, farmData);
+      const authorizedForFarm = await isCooperativeAuthorizedForFarm(actorUid, {
+        ...farmData,
+        farmId: farmSnap.id,
+      });
       if (!authorizedForFarm) {
         throw new Error(
           "Authorization Error: You are not authorized to list this farm's inventory."
@@ -2009,19 +2012,33 @@ export async function adjustMarketplaceAvailability(
       : null;
 
     if (!isAdmin) {
-      const ownsFarm =
-        farmSnapshot?.exists === true &&
-        farmSnapshot.get("farmerId") === actorUid;
+      const farmDataObj = farmSnapshot?.exists === true ? farmSnapshot.data() || {} : null;
+      const ownsFarmDirectly =
+        farmDataObj !== null && farmDataObj.farmerId === actorUid;
 
-      const ownsFarmerListing =
-        currentListing?.sellerHolderType?.toLowerCase() === "farmer" &&
-        currentListing.sellerHolderId === actorUid;
+      const authorizedForFarm =
+        ownsFarmDirectly ||
+        (farmDataObj !== null &&
+          (await isCooperativeAuthorizedForFarm(actorUid, {
+            ...farmDataObj,
+            farmId: farmSnapshot?.id,
+          })));
 
-      if (
-        !ownsFarm ||
-        sellerHolderId !== actorUid ||
-        (currentListing && !ownsFarmerListing)
-      ) {
+      const ownsListingDirectly =
+        sellerHolderId === actorUid &&
+        (!currentListing ||
+          currentListing.sellerHolderId === actorUid ||
+          currentListing.createdByUid === actorUid);
+
+      const authorizedForHolding =
+        ownsListingDirectly ||
+        (await isCooperativeAuthorizedForHolding(actorUid, {
+          holderId: currentListing?.sellerHolderId || sellerHolderId,
+          holderType: currentListing?.sellerHolderType || "farmer",
+          lotId,
+        }));
+
+      if (!authorizedForFarm || !authorizedForHolding) {
         throw new Error(
           "Authorization Error: You are not authorized to adjust this inventory."
         );

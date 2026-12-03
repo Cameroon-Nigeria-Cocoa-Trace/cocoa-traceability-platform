@@ -2,6 +2,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/authServer";
 import { firebaseAdminAuth, firebaseAdminDb } from "@/lib/firebaseAdmin";
+import { isCooperativeAuthorizedForHolding } from "@/lib/serverCooperativeAuth";
 import type {
   CertificateHolding,
   QRCode,
@@ -102,12 +103,12 @@ export async function POST(
       }
 
       if (!isAdmin) {
-        // Organization memberships need a trusted server-side verifier.
-        // Until it exists, fail closed for non-farmer organizational holdings.
-        if (
-          holding.holderType.toLowerCase() !== "farmer" ||
-          holding.holderId !== user.userId
-        ) {
+        const isAuthorized = await isCooperativeAuthorizedForHolding(user.userId, {
+          holderId: holding.holderId,
+          holderType: holding.holderType,
+          lotId: holding.lotId,
+        });
+        if (!isAuthorized) {
           throw new Error(
             "Authorization Error: You are not authorized to deactivate this QR package."
           );

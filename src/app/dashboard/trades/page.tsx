@@ -58,7 +58,7 @@ import { PurchaseOrderPipelineView } from "@/components/trades/PurchaseOrderPipe
 
 
 export default function TradeManagementPage() {
-  const { user, farms, userProfile, userRole, isCooperative } = useFirebase();
+  const { user, farms, userProfile, cooperativeProfile, userRole, isCooperative } = useFirebase();
 
   const apiClient = useMemo(() => {
     return createCocoaApiClient(async () => {
@@ -75,6 +75,27 @@ export default function TradeManagementPage() {
       farms.some((f) => f.cooperativeOrgId || (f as any).cooperative)
     );
   }, [userRole, userProfile, isCooperative, farms]);
+
+  const managedBuyerIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (user?.uid) ids.add(user.uid);
+    if (userProfile?.cooperativeOrgId) ids.add(userProfile.cooperativeOrgId);
+    if (cooperativeProfile?.cooperativeOrgId) ids.add(cooperativeProfile.cooperativeOrgId);
+    return Array.from(ids);
+  }, [user, userProfile, cooperativeProfile]);
+
+  const managedSellerIds = useMemo(() => {
+    const ids = new Set<string>(managedBuyerIds);
+    farms.forEach((f) => {
+      if (f.farmerId) ids.add(f.farmerId);
+      if (f.cooperativeOrgId) ids.add(f.cooperativeOrgId);
+      if (f.cooperativeUserId) ids.add(f.cooperativeUserId);
+    });
+    return Array.from(ids);
+  }, [managedBuyerIds, farms]);
+
+  const managedBuyerIdSet = useMemo(() => new Set(managedBuyerIds), [managedBuyerIds]);
+  const managedSellerIdSet = useMemo(() => new Set(managedSellerIds), [managedSellerIds]);
 
   const [selectedFarmerFilter, setSelectedFarmerFilter] = useState<string>("ALL");
 
@@ -248,7 +269,7 @@ export default function TradeManagementPage() {
   };
 
   useEffect(() => {
-    if (selectedTrade && user && selectedTrade.buyerId === user.uid) {
+    if (selectedTrade && user && managedBuyerIdSet.has(selectedTrade.buyerId)) {
       apiClient.get<{ success: boolean; reviews: any[] }>(`/api/marketplace/reviews?listingId=${selectedTrade.listingId}`)
         .then((res) => {
           if (res && res.success && Array.isArray(res.reviews)) {
@@ -258,7 +279,7 @@ export default function TradeManagementPage() {
         })
         .catch(() => setHasReviewedSelectedTrade(false));
     }
-  }, [selectedTrade, user, apiClient]);
+  }, [selectedTrade, user, managedBuyerIdSet, apiClient]);
 
   const handleTradeReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -369,10 +390,10 @@ export default function TradeManagementPage() {
   const actionRequiredOrdersCount = useMemo(() => {
     if (!user) return 0;
     return purchaseOrders.filter(({ purchaseOrder: po }) => {
-      if (po.sellerId === user.uid) {
+      if (managedSellerIdSet.has(po.sellerId)) {
         return po.status === "po_submitted" || po.status === "off_platform_paid_pending_seller";
       }
-      if (po.buyerId === user.uid) {
+      if (managedBuyerIdSet.has(po.buyerId)) {
         return (
           po.status === "invoice_issued" ||
           po.status === "transfer_fee_pending" ||
@@ -381,7 +402,7 @@ export default function TradeManagementPage() {
       }
       return false;
     }).length;
-  }, [purchaseOrders, user]);
+  }, [purchaseOrders, user, managedSellerIdSet, managedBuyerIdSet]);
 
   // Load Negotiations
   const loadNegotiations = useCallback(async () => {
@@ -661,21 +682,25 @@ export default function TradeManagementPage() {
   // Load user listings for off-platform sale declaration
   useEffect(() => {
     if (showDeclareModal && user) {
+      const endpoint = isCooperativeUser
+        ? "/api/marketplace/listings"
+        : `/api/marketplace/listings?sellerHolderId=${encodeURIComponent(user.uid)}`;
       apiClient
-        .get<{ success: boolean; listings: MarketplaceListing[] }>(
-          `/api/marketplace/listings?sellerHolderId=${encodeURIComponent(user.uid)}`
-        )
+        .get<{ success: boolean; listings: MarketplaceListing[] }>(endpoint)
         .then((res) => {
           if (res && res.success) {
             const avail = (res.listings || []).filter(
-              (l) => l.listingStatus === "available" || l.listingStatus === "under_negotiation"
+              (l) =>
+                (l.listingStatus === "available" || l.listingStatus === "under_negotiation") &&
+                (managedSellerIdSet.has(l.sellerHolderId) ||
+                  (l.createdByUid ? managedSellerIdSet.has(l.createdByUid) : false))
             );
             setMyListings(avail);
           }
         })
         .catch(() => setMyListings([]));
     }
-  }, [showDeclareModal, user, apiClient]);
+  }, [showDeclareModal, user, isCooperativeUser, managedSellerIdSet, apiClient]);
 
   // When listing is selected in off-platform modal, auto-fill price and currency
   useEffect(() => {
@@ -744,7 +769,7 @@ export default function TradeManagementPage() {
         "/api/marketplace/trades/declare-off-platform-sale",
         {
           listingId: declareListingId,
-          sellerHolderId: user?.uid,
+          sellerHolderId: selListing?.sellerHolderId || user?.uid,
           sellerHolderType: declareSellerHolderType,
           buyerId: declareBuyerId.trim(),
           buyerHolderType: declareBuyerHolderType,
@@ -949,6 +974,8 @@ export default function TradeManagementPage() {
           <PurchaseOrderPipelineView
             orders={purchaseOrders}
             currentUserId={user?.uid || ""}
+            managedBuyerIds={managedBuyerIds}
+            managedSellerIds={managedSellerIds}
             currentUserName={user?.displayName || userProfile?.displayName || ""}
             loading={loadingOrders}
             error={ordersError}
@@ -1112,7 +1139,7 @@ export default function TradeManagementPage() {
                 </thead>
                 <tbody className="divide-y divide-[#edf1ea] text-[#394a41]">
                   {filteredTrades.map((t) => {
-                    const isBuyer = t.buyerId === user?.uid;
+                    const isBuyer = managedBuyerIdSet.has(t.buyerId);
                     const isCertified = t.certificationType === "certified";
 
                     return (
@@ -1332,7 +1359,7 @@ export default function TradeManagementPage() {
                     <div className="font-bold flex items-center gap-1.5 text-amber-950">
                       <AlertTriangle size={15} /> Awaiting Buyer Confirmation
                     </div>
-                    {user && selectedTrade.buyerId === user.uid ? (
+                    {user && managedBuyerIdSet.has(selectedTrade.buyerId) ? (
                       <div>
                         <p className="leading-relaxed">
                           The seller has declared this commercial sale. Please review the declared quantity ({selectedTrade.quantityKg} kg) and price ({selectedTrade.negotiatedPricePerKg} {selectedTrade.currency}/kg), and click confirm below to complete the trade.
@@ -1450,7 +1477,7 @@ export default function TradeManagementPage() {
                 )}
 
                 {/* Rate & Comment Section if user is buyer */}
-                {user && selectedTrade.buyerId === user.uid && (
+                {user && managedBuyerIdSet.has(selectedTrade.buyerId) && (
                   <div className="mt-4 rounded-2xl border border-[#dfe7d8] bg-[#f8f9f3] p-4 text-xs">
                     <h4 className="font-bold text-xs text-[#10251d] mb-2 flex items-center gap-1.5">
                       <Star size={15} className="fill-amber-400 text-amber-500" />

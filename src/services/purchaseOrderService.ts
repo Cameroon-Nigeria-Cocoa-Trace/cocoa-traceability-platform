@@ -32,6 +32,12 @@ import {
   createFlutterwaveStandardPayment,
   verifyFlutterwaveTransactionByReference,
 } from "./flutterwaveService";
+import {
+  getAffiliatedFarmerIds,
+  getCooperativeActorInfo,
+  isCooperativeAuthorizedForHolding,
+  isPlatformAdmin,
+} from "@/lib/serverCooperativeAuth";
 
 export const PO_COLLECTIONS = {
   PURCHASE_ORDERS: "purchaseOrders",
@@ -140,28 +146,53 @@ async function resolveSellerContactSnapshot(listing: MarketplaceListing): Promis
   }
 
   if (!contactName || (!phone && !email)) {
+    const candidateDocs = [
+      firebaseAdminDb.collection("cooperatives").doc(listing.sellerHolderId).get(),
+      firebaseAdminDb.collection("cooperative_organizations").doc(listing.sellerHolderId).get(),
+      firebaseAdminDb.collection("cooperative_profiles").doc(listing.sellerHolderId).get(),
+      firebaseAdminDb.collection("users").doc(listing.sellerHolderId).get(),
+    ];
+    if (listing.createdByUid && listing.createdByUid !== listing.sellerHolderId) {
+      candidateDocs.push(firebaseAdminDb.collection("users").doc(listing.createdByUid).get());
+    }
+
     try {
-      const userSnap = await firebaseAdminDb.collection("users").doc(listing.sellerHolderId).get();
-      if (userSnap.exists) {
-        const u = userSnap.data() || {};
+      const snaps = await Promise.all(candidateDocs);
+      for (const snap of snaps) {
+        if (!snap.exists) continue;
+        const u = snap.data() || {};
         if (!contactName) {
           contactName =
-            typeof u.displayName === "string" && u.displayName.trim()
-              ? u.displayName.trim()
-              : typeof u.name === "string"
+            typeof u.organizationName === "string" && u.organizationName.trim()
+              ? u.organizationName.trim()
+              : typeof u.name === "string" && u.name.trim()
                 ? u.name.trim()
-                : "";
+                : typeof u.displayName === "string" && u.displayName.trim()
+                  ? u.displayName.trim()
+                  : "";
         }
         if (!phone) {
           phone =
             typeof u.phone === "string" && u.phone.trim()
               ? u.phone.trim()
-              : typeof u.phoneNumber === "string"
+              : typeof u.phoneNumber === "string" && u.phoneNumber.trim()
                 ? u.phoneNumber.trim()
+                : typeof u.contactPhone === "string" && u.contactPhone.trim()
+                  ? u.contactPhone.trim()
+                  : "";
+        }
+        if (!email) {
+          email =
+            typeof u.email === "string" && u.email.trim()
+              ? u.email.trim()
+              : typeof u.contactEmail === "string" && u.contactEmail.trim()
+                ? u.contactEmail.trim()
                 : "";
         }
-        if (!email && typeof u.email === "string") {
-          email = u.email.trim();
+        if (location === "Cameroon" && typeof u.location === "string" && u.location.trim()) {
+          location = u.location.trim();
+        } else if (location === "Cameroon" && typeof u.region === "string" && u.region.trim()) {
+          location = [u.village, u.region, "Cameroon"].filter(Boolean).join(", ");
         }
       }
     } catch {
@@ -359,19 +390,44 @@ export async function listPurchaseOrderBundlesForUser(
   const cleanUid = userId.trim();
   if (!cleanUid) return [];
 
-  const [buyerSnap, sellerSnap] = await Promise.all([
-    firebaseAdminDb
-      .collection(PO_COLLECTIONS.PURCHASE_ORDERS)
-      .where("buyerId", "==", cleanUid)
-      .get(),
-    firebaseAdminDb
-      .collection(PO_COLLECTIONS.PURCHASE_ORDERS)
-      .where("sellerId", "==", cleanUid)
-      .get(),
+  const actorInfo = await getCooperativeActorInfo(cleanUid);
+  const affiliatedFarmerIds =
+    actorInfo.isCooperative || actorInfo.cooperativeOrgIds.length > 0
+      ? await getAffiliatedFarmerIds(cleanUid)
+      : [];
+
+  const buyerIds = Array.from(new Set([cleanUid, ...actorInfo.cooperativeOrgIds].filter(Boolean)));
+  const sellerIds = Array.from(
+    new Set([cleanUid, ...actorInfo.cooperativeOrgIds, ...affiliatedFarmerIds].filter(Boolean))
+  );
+
+  const queryInChunks = async (field: "buyerId" | "sellerId", ids: string[]) => {
+    const docs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+    for (let i = 0; i < ids.length; i += 10) {
+      const chunk = ids.slice(i, i + 10);
+      if (chunk.length === 0) continue;
+      const snap =
+        chunk.length === 1
+          ? await firebaseAdminDb
+              .collection(PO_COLLECTIONS.PURCHASE_ORDERS)
+              .where(field, "==", chunk[0])
+              .get()
+          : await firebaseAdminDb
+              .collection(PO_COLLECTIONS.PURCHASE_ORDERS)
+              .where(field, "in", chunk)
+              .get();
+      docs.push(...snap.docs);
+    }
+    return docs;
+  };
+
+  const [buyerDocs, sellerDocs] = await Promise.all([
+    queryInChunks("buyerId", buyerIds),
+    queryInChunks("sellerId", sellerIds),
   ]);
 
   const poMap = new Map<string, PurchaseOrder>();
-  for (const d of [...buyerSnap.docs, ...sellerSnap.docs]) {
+  for (const d of [...buyerDocs, ...sellerDocs]) {
     poMap.set(d.id, d.data() as PurchaseOrder);
   }
 
@@ -477,7 +533,16 @@ export async function createPurchaseOrder(
 
   const listing = listingSnap.data() as MarketplaceListing;
 
-  if (listing.sellerHolderId === buyerUid || listing.createdByUid === buyerUid) {
+  const isSellerSelf =
+    listing.sellerHolderId === buyerUid ||
+    listing.createdByUid === buyerUid ||
+    (await isCooperativeAuthorizedForHolding(buyerUid, {
+      holderId: listing.sellerHolderId,
+      holderType: listing.sellerHolderType,
+      lotId: listing.lotId,
+    }));
+
+  if (isSellerSelf) {
     throw new Error("Authorization Error: Sellers cannot create a purchase order on their own listing.");
   }
 
@@ -658,7 +723,16 @@ export async function confirmPurchaseOrderBySeller(
     }
     const po = poSnap.data() as PurchaseOrder;
 
-    if (po.sellerId !== sellerUid) {
+    const isAuthorizedSeller =
+      po.sellerId === sellerUid ||
+      (await isCooperativeAuthorizedForHolding(sellerUid, {
+        holderId: po.sellerId,
+        holderType: po.sellerHolderType,
+        lotId: po.lotId,
+      })) ||
+      (await isPlatformAdmin(sellerUid));
+
+    if (!isAuthorizedSeller) {
       throw new Error("Authorization Error: Only the listing seller can sign and confirm this Purchase Order.");
     }
 
@@ -779,7 +853,16 @@ export async function initiateOnPlatformInvoicePayment(input: {
   }
   const po = poSnap.data() as PurchaseOrder;
 
-  if (po.buyerId !== buyerUid) {
+  const isAuthorizedBuyer =
+    po.buyerId === buyerUid ||
+    (await isCooperativeAuthorizedForHolding(buyerUid, {
+      holderId: po.buyerId,
+      holderType: po.buyerHolderType,
+      lotId: po.lotId,
+    })) ||
+    (await isPlatformAdmin(buyerUid));
+
+  if (!isAuthorizedBuyer) {
     throw new Error("Authorization Error: Only the buyer on this Purchase Order can pay the invoice.");
   }
   if (po.status !== "invoice_issued" || !po.invoiceId) {
@@ -967,7 +1050,13 @@ export async function verifyAndFinalizeOnPlatformInvoicePayment(
   }
   const initialPayment = initialSnap.data() as any;
 
-  if (initialPayment.buyerUid !== buyerUid) {
+  const buyerActorInfo = initialPayment.buyerUid !== buyerUid ? await getCooperativeActorInfo(buyerUid) : null;
+  const isAuthorizedBuyer =
+    initialPayment.buyerUid === buyerUid ||
+    Boolean(buyerActorInfo && buyerActorInfo.cooperativeOrgIds.includes(initialPayment.buyerUid)) ||
+    (await isPlatformAdmin(buyerUid));
+
+  if (!isAuthorizedBuyer) {
     throw new Error("Authorization Error: You cannot verify another buyer's payment.");
   }
 
@@ -1301,7 +1390,16 @@ export async function markOffPlatformPaymentByBuyer(input: {
     }
     const po = poSnap.data() as PurchaseOrder;
 
-    if (po.buyerId !== buyerUid) {
+    const isAuthorizedBuyer =
+      po.buyerId === buyerUid ||
+      (await isCooperativeAuthorizedForHolding(buyerUid, {
+        holderId: po.buyerId,
+        holderType: po.buyerHolderType,
+        lotId: po.lotId,
+      })) ||
+      (await isPlatformAdmin(buyerUid));
+
+    if (!isAuthorizedBuyer) {
       throw new Error("Authorization Error: Only the buyer can upload a payment receipt for this order.");
     }
     if (po.status !== "invoice_issued") {
@@ -1379,7 +1477,16 @@ export async function confirmOffPlatformPaymentBySeller(input: {
     }
     const po = poSnap.data() as PurchaseOrder;
 
-    if (po.sellerId !== sellerUid) {
+    const isAuthorizedSeller =
+      po.sellerId === sellerUid ||
+      (await isCooperativeAuthorizedForHolding(sellerUid, {
+        holderId: po.sellerId,
+        holderType: po.sellerHolderType,
+        lotId: po.lotId,
+      })) ||
+      (await isPlatformAdmin(sellerUid));
+
+    if (!isAuthorizedSeller) {
       throw new Error(
         "Authorization Error: Only the seller can confirm off-platform payment and initialize transfer."
       );
@@ -1496,7 +1603,16 @@ export async function initiateOffPlatformTransferFeePayment(input: {
   }
   const po = poSnap.data() as PurchaseOrder;
 
-  if (po.buyerId !== buyerUid) {
+  const isAuthorizedBuyer =
+    po.buyerId === buyerUid ||
+    (await isCooperativeAuthorizedForHolding(buyerUid, {
+      holderId: po.buyerId,
+      holderType: po.buyerHolderType,
+      lotId: po.lotId,
+    })) ||
+    (await isPlatformAdmin(buyerUid));
+
+  if (!isAuthorizedBuyer) {
     throw new Error("Authorization Error: Only the buyer can pay the 0.5% certificate transfer fee.");
   }
   if (po.status !== "transfer_fee_pending") {
@@ -1617,7 +1733,13 @@ export async function verifyAndFinalizeOffPlatformTransferFeePayment(
   }
   const initialPayment = initialSnap.data() as any;
 
-  if (initialPayment.buyerUid !== buyerUid) {
+  const trfActorInfo = initialPayment.buyerUid !== buyerUid ? await getCooperativeActorInfo(buyerUid) : null;
+  const isAuthorizedBuyer =
+    initialPayment.buyerUid === buyerUid ||
+    Boolean(trfActorInfo && trfActorInfo.cooperativeOrgIds.includes(initialPayment.buyerUid)) ||
+    (await isPlatformAdmin(buyerUid));
+
+  if (!isAuthorizedBuyer) {
     throw new Error("Authorization Error: You cannot verify another buyer's payment.");
   }
 
@@ -1887,7 +2009,16 @@ export async function confirmDeliveryByBuyer(input: {
     }
     const po = poSnap.data() as PurchaseOrder;
 
-    if (po.buyerId !== buyerUid) {
+    const isAuthorizedBuyer =
+      po.buyerId === buyerUid ||
+      (await isCooperativeAuthorizedForHolding(buyerUid, {
+        holderId: po.buyerId,
+        holderType: po.buyerHolderType,
+        lotId: po.lotId,
+      })) ||
+      (await isPlatformAdmin(buyerUid));
+
+    if (!isAuthorizedBuyer) {
       throw new Error("Authorization Error: Only the buyer can confirm cocoa delivery.");
     }
     if (po.status !== "delivery_initialized") {
