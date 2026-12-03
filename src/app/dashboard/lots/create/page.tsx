@@ -79,7 +79,15 @@ function CreateCocoaLotContent() {
     searchParams.get("productionRecordId") || "";
   const initialHarvestId = searchParams.get("harvestId") || "";
 
-  const { user, farms, loading: authLoading } = useFirebase();
+  const {
+    user,
+    farms,
+    farmsLoading,
+    userProfile,
+    userRole,
+    isCooperative,
+    loading: authLoading,
+  } = useFirebase();
 
   const apiClient = useMemo(
     () =>
@@ -90,10 +98,22 @@ function CreateCocoaLotContent() {
     [user]
   );
 
+  const isCooperativeUser = useMemo(() => {
+    return (
+      isCooperative ||
+      userRole === "cooperative" ||
+      userProfile?.role === "cooperative" ||
+      farms.some((f) => Boolean(f.cooperativeOrgId || f.cooperativeUserId || f.cooperative))
+    );
+  }, [isCooperative, userRole, userProfile, farms]);
+
   const userFarms = useMemo(() => {
     if (!user) return [];
+    if (isCooperativeUser) {
+      return farms;
+    }
     return farms.filter((farm) => farm.farmerId === user.uid);
-  }, [farms, user]);
+  }, [farms, user, isCooperativeUser]);
 
   const [selectedFarmId, setSelectedFarmId] =
     useState(initialFarmId);
@@ -150,7 +170,7 @@ function CreateCocoaLotContent() {
 
   // Keep the selected farm within the current user's accessible farms.
   useEffect(() => {
-    if (authLoading) return;
+    if (authLoading || farmsLoading) return;
 
     if (!user) {
       setSelectedFarmId("");
@@ -187,6 +207,7 @@ function CreateCocoaLotContent() {
     }
   }, [
     authLoading,
+    farmsLoading,
     user,
     userFarms,
     selectedFarmId,
@@ -513,13 +534,13 @@ function CreateCocoaLotContent() {
     }
   }
 
-  if (authLoading) {
+  if (authLoading || (user && farmsLoading)) {
     return (
       <div className="min-h-screen bg-[#f7f8f3] text-[#10251d]">
         <Navbar />
         <main className="mx-auto max-w-7xl px-4 pt-28 pb-16 sm:px-6 sm:pt-32 lg:px-8">
           <p className="text-sm text-[#57655d]">
-            Verifying your account...
+            {authLoading ? "Verifying your account..." : "Loading accessible farms..."}
           </p>
         </main>
       </div>
@@ -575,10 +596,10 @@ function CreateCocoaLotContent() {
               Register a farm before creating a cocoa lot.
             </p>
             <Link
-              href="/dashboard/farms"
+              href={isCooperativeUser ? "/dashboard/cooperative" : "/dashboard/farms"}
               className="mt-5 inline-flex rounded-full bg-[#0b3528] px-5 py-3 text-sm font-bold text-white hover:bg-[#07241b]"
             >
-              View Farms
+              {isCooperativeUser ? "Manage Cooperative Farms" : "View Farms"}
             </Link>
           </div>
         ) : (
@@ -653,13 +674,17 @@ function CreateCocoaLotContent() {
                 >
                   {userFarms.map((farm) => (
                     <option key={farm.id} value={farm.id}>
-                      {farm.farmName} — {farm.region}
+                      {farm.farmName}
+                      {farm.farmerName && farm.farmerId !== user?.uid ? ` (${farm.farmerName})` : ""} — {farm.region}
                     </option>
                   ))}
                 </select>
 
                 {selectedFarm && (
                   <p className="mt-1.5 text-xs text-[#57655d]">
+                    {selectedFarm.farmerName && selectedFarm.farmerId !== user?.uid
+                      ? `${selectedFarm.farmerName} · `
+                      : ""}
                     {selectedFarm.region}
                     {selectedFarm.sizeHectares
                       ? ` · ${selectedFarm.sizeHectares} hectares`

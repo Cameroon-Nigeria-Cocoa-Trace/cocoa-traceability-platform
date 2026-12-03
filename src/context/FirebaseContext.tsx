@@ -93,6 +93,7 @@ export interface UserProfileData {
   onboardingCompleted?: boolean;
   cooperativeOrgId?: string;
   cooperativeOrgName?: string;
+  cooperativeId?: string;
   agencyId?: string;
   agencyName?: string;
   facilityId?: string;
@@ -122,6 +123,7 @@ interface FirebaseContextType {
   logout: () => Promise<void>;
   lots: Product[];
   farms: FarmRecord[];
+  farmsLoading: boolean;
   pendingDrafts: PendingFarmDraft[];
   syncPendingDrafts: () => Promise<void>;
   registerFarm: (farm: Omit<FarmRecord, "id" | "farmerId" | "createdAt">) => Promise<FarmRecord>;
@@ -150,6 +152,7 @@ const FirebaseContext = createContext<FirebaseContextType>({
   logout: async () => {},
   lots: [],
   farms: [],
+  farmsLoading: false,
   pendingDrafts: [],
   syncPendingDrafts: async () => {},
   registerFarm: async () => {
@@ -185,6 +188,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [onboardingChecked, setOnboardingChecked] = useState(false);
   const [lots] = useState<Product[]>([]);
   const [farms, setFarms] = useState<FarmRecord[]>([]);
+  const [farmsLoading, setFarmsLoading] = useState(true);
   const [pendingDrafts, setPendingDrafts] = useState<PendingFarmDraft[]>([]);
 
   const setUserRole = useCallback((newRole: "farmer" | "cooperative" | "agent" | "warehouse" | "admin") => {
@@ -601,10 +605,19 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       ownerUid.startsWith("demo_producer_") ||
       auth.currentUser?.uid !== ownerUid
     ) {
+      setFarmsLoading(false);
       return () => {
         active = false;
       };
     }
+
+    setFarmsLoading(true);
+
+    const isInactiveStatus = (status: unknown): boolean => {
+      if (typeof status !== "string") return false;
+      const s = status.trim().toLowerCase();
+      return s === "withdrawn" || s === "inactive" || s === "revoked" || s === "declined";
+    };
 
     const loadAllFarms = async () => {
       try {
@@ -618,56 +631,152 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         });
 
         // 2. If cooperative, fetch associated farmers and their farms
-        const isCoopUser = userRole === "cooperative" || userProfile?.role === "cooperative" || cooperativeProfile != null;
+        const isCoopUser =
+          userRole === "cooperative" ||
+          userProfile?.role === "cooperative" ||
+          cooperativeProfile != null;
+
         if (isCoopUser) {
           const candidateCoopIds = new Set<string>([ownerUid]);
           if (cooperativeProfile?.cooperativeOrgId) candidateCoopIds.add(cooperativeProfile.cooperativeOrgId);
           if (userProfile?.cooperativeOrgId) candidateCoopIds.add(userProfile.cooperativeOrgId);
+          if (userProfile?.cooperativeId) candidateCoopIds.add(userProfile.cooperativeId);
+          if (userProfile?.organizationId) candidateCoopIds.add(userProfile.organizationId);
           candidateCoopIds.add(`org_coop_${ownerUid}`);
           candidateCoopIds.add(`org_coop_${ownerUid.slice(0, 8)}`);
 
+          try {
+            const [coopOrgSnaps, coopSnaps] = await Promise.all([
+              Promise.all([
+                getDocs(query(collection(db, "cooperative_organizations"), where("createdBy", "==", ownerUid))),
+                getDocs(query(collection(db, "cooperative_organizations"), where("adminId", "==", ownerUid))),
+                getDocs(query(collection(db, "cooperative_organizations"), where("userId", "==", ownerUid))),
+              ]),
+              Promise.all([
+                getDocs(query(collection(db, "cooperatives"), where("createdBy", "==", ownerUid))),
+                getDocs(query(collection(db, "cooperatives"), where("adminId", "==", ownerUid))),
+                getDocs(query(collection(db, "cooperatives"), where("userId", "==", ownerUid))),
+              ]),
+            ]);
+
+            for (const snap of [...coopOrgSnaps, ...coopSnaps]) {
+              snap.forEach((d) => {
+                candidateCoopIds.add(d.id);
+                const data = d.data() as Record<string, unknown>;
+                if (typeof data.id === "string" && data.id) {
+                  candidateCoopIds.add(data.id);
+                }
+              });
+            }
+          } catch (orgErr) {
+            console.warn("Coop org discovery warning:", orgErr);
+          }
+
           const memberFarmerIds = new Set<string>();
+          const delegatedSingleFarmIds = new Set<string>();
 
-          for (const cid of candidateCoopIds) {
-            try {
-              const assocSnap = await getDocs(query(collection(db, "farmerCooperativeAssociations"), where("cooperativeOrgId", "==", cid)));
-              assocSnap.forEach((d) => {
-                const data = d.data() as Record<string, unknown>;
-                if (data.status !== "withdrawn" && data.status !== "inactive" && typeof data.farmerId === "string") {
-                  memberFarmerIds.add(data.farmerId);
-                }
-              });
+          const handleAssocDoc = (data: Record<string, unknown>) => {
+            if (isInactiveStatus(data.status)) return;
+            const scope = typeof data.farmScope === "string" ? data.farmScope.toLowerCase() : "all";
+            const delegated = Array.isArray(data.delegatedFarmIds)
+              ? data.delegatedFarmIds.map((x) => String(x)).filter(Boolean)
+              : [];
 
-              const memSnap = await getDocs(query(collection(db, "cooperative_memberships"), where("cooperativeOrgId", "==", cid)));
-              memSnap.forEach((d) => {
-                const data = d.data() as Record<string, unknown>;
-                if (typeof data.farmerId === "string") {
-                  memberFarmerIds.add(data.farmerId);
-                }
-              });
-
-              const coopFarmSnap = await getDocs(query(farmsRef, where("cooperativeOrgId", "==", cid)));
-              coopFarmSnap.forEach((d) => {
-                const f = { ...d.data(), id: d.id } as FarmRecord;
-                fetchedFarmsMap.set(f.id, f);
-                if (f.farmerId) memberFarmerIds.add(f.farmerId);
-              });
-            } catch (e) {
-              console.warn("Coop association load warning:", e);
+            if (
+              scope === "single_farm" &&
+              delegated.length > 0 &&
+              !delegated.includes("ALL")
+            ) {
+              delegated.forEach((fId) => delegatedSingleFarmIds.add(fId));
+            } else if (typeof data.farmerId === "string" && data.farmerId) {
+              memberFarmerIds.add(data.farmerId);
             }
+          };
+
+          try {
+            const assocCol = collection(db, "farmerCooperativeAssociations");
+            const memCol = collection(db, "cooperative_memberships");
+            const coopIdList = Array.from(candidateCoopIds);
+
+            const assocQueries = [
+              ...coopIdList.map((cid) => getDocs(query(assocCol, where("cooperativeOrgId", "==", cid)))),
+              ...coopIdList.map((cid) => getDocs(query(assocCol, where("cooperativeId", "==", cid)))),
+              getDocs(query(assocCol, where("cooperativeUserId", "==", ownerUid))),
+              ...(user?.email ? [getDocs(query(assocCol, where("cooperativeEmail", "==", user.email)))] : []),
+            ];
+
+            const memQueries = [
+              ...coopIdList.map((cid) => getDocs(query(memCol, where("cooperativeOrgId", "==", cid)))),
+              ...coopIdList.map((cid) => getDocs(query(memCol, where("cooperativeId", "==", cid)))),
+              getDocs(query(memCol, where("cooperativeUserId", "==", ownerUid))),
+            ];
+
+            const directFarmQueries = [
+              ...coopIdList.map((cid) => getDocs(query(farmsRef, where("cooperativeOrgId", "==", cid)))),
+              ...coopIdList.map((cid) => getDocs(query(farmsRef, where("cooperativeId", "==", cid)))),
+              getDocs(query(farmsRef, where("cooperativeUserId", "==", ownerUid))),
+              ...(user?.email ? [getDocs(query(farmsRef, where("cooperativeEmail", "==", user.email)))] : []),
+            ];
+
+            const [assocResults, memResults, directFarmResults] = await Promise.all([
+              Promise.allSettled(assocQueries),
+              Promise.allSettled(memQueries),
+              Promise.allSettled(directFarmQueries),
+            ]);
+
+            assocResults.forEach((res) => {
+              if (res.status === "fulfilled") {
+                res.value.forEach((d) => handleAssocDoc(d.data() as Record<string, unknown>));
+              }
+            });
+
+            memResults.forEach((res) => {
+              if (res.status === "fulfilled") {
+                res.value.forEach((d) => {
+                  const data = d.data() as Record<string, unknown>;
+                  if (!isInactiveStatus(data.status) && typeof data.farmerId === "string" && data.farmerId) {
+                    memberFarmerIds.add(data.farmerId);
+                  }
+                });
+              }
+            });
+
+            directFarmResults.forEach((res) => {
+              if (res.status === "fulfilled") {
+                res.value.forEach((d) => {
+                  const f = { ...d.data(), id: d.id } as FarmRecord;
+                  fetchedFarmsMap.set(f.id, f);
+                });
+              }
+            });
+          } catch (e) {
+            console.warn("Coop association load warning:", e);
           }
 
-          for (const fId of memberFarmerIds) {
-            try {
-              const fSnap = await getDocs(query(farmsRef, where("farmerId", "==", fId)));
-              fSnap.forEach((d) => {
-                const f = { ...d.data(), id: d.id } as FarmRecord;
-                fetchedFarmsMap.set(f.id, f);
-              });
-            } catch (e) {
-              console.warn("Member farm load warning:", e);
-            }
-          }
+          await Promise.all([
+            ...Array.from(delegatedSingleFarmIds).map(async (fId) => {
+              if (fetchedFarmsMap.has(fId)) return;
+              try {
+                const farmSnap = await getDoc(doc(db, "farms", fId));
+                if (farmSnap.exists()) {
+                  fetchedFarmsMap.set(farmSnap.id, { ...farmSnap.data(), id: farmSnap.id } as FarmRecord);
+                }
+              } catch (e) {
+                console.warn("Delegated farm load warning:", e);
+              }
+            }),
+            ...Array.from(memberFarmerIds).map(async (fId) => {
+              try {
+                const fSnap = await getDocs(query(farmsRef, where("farmerId", "==", fId)));
+                fSnap.forEach((d) => {
+                  const f = { ...d.data(), id: d.id } as FarmRecord;
+                  fetchedFarmsMap.set(f.id, f);
+                });
+              } catch (e) {
+                console.warn("Member farm load warning:", e);
+              }
+            }),
+          ]);
         }
 
         if (active && auth.currentUser?.uid === ownerUid) {
@@ -675,6 +784,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (err) {
         console.error("Error loading farms:", err);
+      } finally {
+        if (active && auth.currentUser?.uid === ownerUid) {
+          setFarmsLoading(false);
+        }
       }
     };
 
@@ -1065,6 +1178,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         logout,
         lots,
         farms,
+        farmsLoading,
         pendingDrafts,
         syncPendingDrafts,
         registerFarm,

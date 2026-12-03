@@ -119,6 +119,7 @@ export interface CocoaLot {
   lotId: string;
   lotNumber: string; // Identifiable traceable lot number
   farmId: string; // Upstream Cameroon farm
+  farmerId?: string; // Upstream farm owner Firebase UID
   productionRecordId: string; // Upstream production record
   harvestId: string; // Upstream harvest event
   originCountry: "Cameroon"; // Locked country of origin

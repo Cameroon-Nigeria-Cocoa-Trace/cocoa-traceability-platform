@@ -540,6 +540,9 @@ export async function POST(req: NextRequest) {
             .toString(36)
             .toUpperCase()}-${randomSuffix}`,
           farmId,
+          ...(typeof farm.farmerId === "string" && farm.farmerId.trim()
+            ? { farmerId: farm.farmerId.trim() }
+            : {}),
           productionRecordId,
           harvestId,
           originCountry: "Cameroon",
