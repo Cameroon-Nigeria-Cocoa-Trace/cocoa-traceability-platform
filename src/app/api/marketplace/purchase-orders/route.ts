@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/authServer";
+import { isFirestoreQuotaError, getFirestoreQuotaMessage } from "@/lib/firestoreError";
 import {
   createPurchaseOrder,
   listPurchaseOrderBundlesForUser,
@@ -9,6 +10,9 @@ function handleApiError(error: unknown, fallback: string) {
   const msg = error instanceof Error ? error.message : String(error);
   console.error("[PurchaseOrder API Error]:", msg);
 
+  if (isFirestoreQuotaError(error)) {
+    return NextResponse.json({ error: getFirestoreQuotaMessage() }, { status: 429 });
+  }
   if (msg.includes("Authentication") || msg.toLowerCase().includes("unauthorized")) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }

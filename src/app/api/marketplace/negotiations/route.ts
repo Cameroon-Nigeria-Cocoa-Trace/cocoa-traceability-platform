@@ -10,6 +10,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
+import { isFirestoreQuotaError, getFirestoreQuotaMessage } from "@/lib/firestoreError";
 import {
   getAffiliatedFarmerIds,
   getCooperativeActorInfo,
@@ -119,7 +120,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Fetch any listing referenced in accessMap that wasn't already loaded
+    // Fetch any listing referenced in accessMap that wasn't already loaded (batched getAll)
     const missingListingIds = Array.from(
       new Set(
         Array.from(accessMap.values())
@@ -127,18 +128,19 @@ export async function GET(req: NextRequest) {
           .filter((id) => id && !sellerListingsMap.has(id))
       )
     );
-    await Promise.all(
-      missingListingIds.map(async (id) => {
-        const snap = await firebaseAdminDb
-          .collection("marketplaceListings")
-          .doc(id)
-          .get();
+    if (missingListingIds.length > 0) {
+      const missingListingSnaps = await firebaseAdminDb.getAll(
+        ...missingListingIds.map((id) =>
+          firebaseAdminDb.collection("marketplaceListings").doc(id)
+        )
+      );
+      for (const snap of missingListingSnaps) {
         if (snap.exists) {
           const l = snap.data() as MarketplaceListing;
-          sellerListingsMap.set(l.listingId, l);
+          sellerListingsMap.set(l.listingId || snap.id, l);
         }
-      })
-    );
+      }
+    }
 
     // Map (listingId::buyerId) -> latest non-cancelled purchase order
     const poByListingAndBuyer = new Map<
@@ -175,11 +177,46 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Cache buyer profile lookups
+    // Batch-fetch unique buyer profiles
+    const buyerIdsToFetch = Array.from(
+      new Set(
+        Array.from(accessMap.values())
+          .map((rec) => rec.buyerUid || rec.buyerId)
+          .filter((bId): bId is string => Boolean(bId && bId !== "prospective_buyer"))
+      )
+    );
+
     const buyerProfileCache = new Map<
       string,
       SellerNegotiationItem["buyerProfile"]
     >();
+
+    if (buyerIdsToFetch.length > 0) {
+      try {
+        const userSnaps = await firebaseAdminDb.getAll(
+          ...buyerIdsToFetch.map((bId) => firebaseAdminDb.collection("users").doc(bId))
+        );
+        for (const uDoc of userSnaps) {
+          if (!uDoc.exists) continue;
+          const u = uDoc.data() || {};
+          buyerProfileCache.set(uDoc.id, {
+            userId: uDoc.id,
+            displayName:
+              (typeof u.displayName === "string" && u.displayName) ||
+              (typeof u.name === "string" && u.name) ||
+              undefined,
+            email: typeof u.email === "string" ? u.email : undefined,
+            phone:
+              (typeof u.phone === "string" && u.phone) ||
+              (typeof u.phoneNumber === "string" && u.phoneNumber) ||
+              undefined,
+            role: typeof u.role === "string" ? u.role : undefined,
+          });
+        }
+      } catch {
+        // Non-blocking fallback
+      }
+    }
 
     const negotiations: SellerNegotiationItem[] = [];
 
@@ -189,39 +226,7 @@ export async function GET(req: NextRequest) {
       if (rec.accessStatus === "revoked" || rec.status === "revoked") continue;
 
       const bId = rec.buyerUid || rec.buyerId;
-      let buyerProfile: SellerNegotiationItem["buyerProfile"] = undefined;
-
-      if (bId && bId !== "prospective_buyer") {
-        if (buyerProfileCache.has(bId)) {
-          buyerProfile = buyerProfileCache.get(bId);
-        } else {
-          try {
-            const uDoc = await firebaseAdminDb
-              .collection("users")
-              .doc(bId)
-              .get();
-            if (uDoc.exists) {
-              const u = uDoc.data() || {};
-              buyerProfile = {
-                userId: bId,
-                displayName:
-                  (typeof u.displayName === "string" && u.displayName) ||
-                  (typeof u.name === "string" && u.name) ||
-                  undefined,
-                email: typeof u.email === "string" ? u.email : undefined,
-                phone:
-                  (typeof u.phone === "string" && u.phone) ||
-                  (typeof u.phoneNumber === "string" && u.phoneNumber) ||
-                  undefined,
-                role: typeof u.role === "string" ? u.role : undefined,
-              };
-            }
-          } catch {
-            // Continue without profile
-          }
-          buyerProfileCache.set(bId, buyerProfile);
-        }
-      }
+      const buyerProfile = bId ? buyerProfileCache.get(bId) : undefined;
 
       const linkedPo = bId
         ? poByListingAndBuyer.get(`${rec.listingId}::${bId}`)
@@ -272,6 +277,12 @@ export async function GET(req: NextRequest) {
       count: negotiations.length,
     });
   } catch (error: unknown) {
+    if (isFirestoreQuotaError(error)) {
+      return NextResponse.json(
+        { success: false, error: getFirestoreQuotaMessage() },
+        { status: 429 }
+      );
+    }
     const message =
       error instanceof Error ? error.message : "Internal Server Error";
     return NextResponse.json(

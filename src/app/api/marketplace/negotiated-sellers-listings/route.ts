@@ -11,6 +11,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
+import { isFirestoreQuotaError, getFirestoreQuotaMessage } from "@/lib/firestoreError";
 import { collectBuyerPriorSellerRelations } from "@/lib/negotiatedSellers";
 import { MarketplaceListing } from "@/types/traceability";
 
@@ -462,6 +463,12 @@ export async function GET(req: NextRequest) {
       count: otherListings.length,
     });
   } catch (error: unknown) {
+    if (isFirestoreQuotaError(error)) {
+      return NextResponse.json(
+        { success: false, error: getFirestoreQuotaMessage() },
+        { status: 429 }
+      );
+    }
     const message =
       error instanceof Error ? error.message : "Internal Server Error";
     console.error("Failed to fetch negotiated sellers' listings:", message);

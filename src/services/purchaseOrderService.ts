@@ -437,27 +437,57 @@ export async function listPurchaseOrderBundlesForUser(
     (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt)
   );
 
-  const bundles: PurchaseOrderBundle[] = await Promise.all(
-    purchaseOrders.map(async (po) => {
-      const [invoiceSnap, deliveryNoteSnap] = await Promise.all([
-        po.invoiceId
-          ? firebaseAdminDb.collection(PO_COLLECTIONS.TRADE_INVOICES).doc(po.invoiceId).get()
-          : Promise.resolve(null),
-        po.deliveryNoteId
-          ? firebaseAdminDb.collection(PO_COLLECTIONS.DELIVERY_NOTES).doc(po.deliveryNoteId).get()
-          : Promise.resolve(null),
-      ]);
-
-      return {
-        purchaseOrder: po,
-        invoice: invoiceSnap && invoiceSnap.exists ? (invoiceSnap.data() as TradeInvoice) : null,
-        deliveryNote:
-          deliveryNoteSnap && deliveryNoteSnap.exists
-            ? (deliveryNoteSnap.data() as DeliveryNote)
-            : null,
-      };
-    })
+  const uniqueInvoiceIds = Array.from(
+    new Set(
+      purchaseOrders
+        .map((po) => po.invoiceId)
+        .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+    )
   );
+  const uniqueDeliveryNoteIds = Array.from(
+    new Set(
+      purchaseOrders
+        .map((po) => po.deliveryNoteId)
+        .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+    )
+  );
+
+  const invoiceMap = new Map<string, TradeInvoice>();
+  const deliveryNoteMap = new Map<string, DeliveryNote>();
+
+  const [invoiceSnaps, deliveryNoteSnaps] = await Promise.all([
+    uniqueInvoiceIds.length > 0
+      ? firebaseAdminDb.getAll(
+          ...uniqueInvoiceIds.map((id) =>
+            firebaseAdminDb.collection(PO_COLLECTIONS.TRADE_INVOICES).doc(id)
+          )
+        )
+      : Promise.resolve([]),
+    uniqueDeliveryNoteIds.length > 0
+      ? firebaseAdminDb.getAll(
+          ...uniqueDeliveryNoteIds.map((id) =>
+            firebaseAdminDb.collection(PO_COLLECTIONS.DELIVERY_NOTES).doc(id)
+          )
+        )
+      : Promise.resolve([]),
+  ]);
+
+  for (const snap of invoiceSnaps) {
+    if (snap.exists) {
+      invoiceMap.set(snap.id, snap.data() as TradeInvoice);
+    }
+  }
+  for (const snap of deliveryNoteSnaps) {
+    if (snap.exists) {
+      deliveryNoteMap.set(snap.id, snap.data() as DeliveryNote);
+    }
+  }
+
+  const bundles: PurchaseOrderBundle[] = purchaseOrders.map((po) => ({
+    purchaseOrder: po,
+    invoice: po.invoiceId ? invoiceMap.get(po.invoiceId) || null : null,
+    deliveryNote: po.deliveryNoteId ? deliveryNoteMap.get(po.deliveryNoteId) || null : null,
+  }));
 
   return bundles;
 }

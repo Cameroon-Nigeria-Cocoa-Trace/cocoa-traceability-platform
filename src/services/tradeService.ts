@@ -1637,23 +1637,20 @@ export interface TradeFilterOptions {
   tradeStatus?: TradeStatus;
 }
 
-/**
- * Lists trades with optional filters.
- */
 export async function listTrades(filters?: TradeFilterOptions): Promise<TradeRecord[]> {
   const colRef = collection(db, COLLECTIONS.TRADES);
-  const snap = await getDocs(colRef);
-  let trades = snap.docs.map((d) => d.data() as TradeRecord);
+  const constraints = [];
+  if (filters?.buyerId) constraints.push(where("buyerId", "==", filters.buyerId));
+  if (filters?.sellerHolderId) constraints.push(where("sellerHolderId", "==", filters.sellerHolderId));
+  if (filters?.lotId) constraints.push(where("lotId", "==", filters.lotId));
+  if (filters?.certificateId) constraints.push(where("certificateId", "==", filters.certificateId));
+  if (filters?.tradeStatus) constraints.push(where("tradeStatus", "==", filters.tradeStatus));
 
-  if (filters) {
-    if (filters.buyerId) trades = trades.filter((t) => t.buyerId === filters.buyerId);
-    if (filters.sellerHolderId) trades = trades.filter((t) => t.sellerHolderId === filters.sellerHolderId);
-    if (filters.lotId) trades = trades.filter((t) => t.lotId === filters.lotId);
-    if (filters.certificateId) trades = trades.filter((t) => t.certificateId === filters.certificateId);
-    if (filters.tradeStatus) trades = trades.filter((t) => t.tradeStatus === filters.tradeStatus);
-  }
+  const q = constraints.length > 0 ? query(colRef, ...constraints) : colRef;
+  const snap = await getDocs(q);
+  const trades = snap.docs.map((d) => d.data() as TradeRecord);
 
-  return trades.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return trades.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
 }
 
 /**

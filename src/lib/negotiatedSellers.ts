@@ -7,6 +7,7 @@
  */
 
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
+import { isFirestoreQuotaError } from "@/lib/firestoreError";
 import { getCooperativeActorInfo } from "@/lib/serverCooperativeAuth";
 import {
   CertificateHolding,
@@ -96,22 +97,34 @@ export async function resolveBuyerEntityIds(buyerUid: string): Promise<Set<strin
   if (!cleanUid) return ids;
 
   const [coopInfo, userSnap, agentSnaps, warehouseSnap] = await Promise.all([
-    getCooperativeActorInfo(cleanUid).catch(() => ({
-      isCooperative: false,
-      isAdmin: false,
-      cooperativeOrgIds: [] as string[],
-    })),
-    firebaseAdminDb.collection("users").doc(cleanUid).get().catch(() => null),
+    getCooperativeActorInfo(cleanUid).catch((err) => {
+      if (isFirestoreQuotaError(err)) throw err;
+      return {
+        isCooperative: false,
+        isAdmin: false,
+        cooperativeOrgIds: [] as string[],
+      };
+    }),
+    firebaseAdminDb.collection("users").doc(cleanUid).get().catch((err) => {
+      if (isFirestoreQuotaError(err)) throw err;
+      return null;
+    }),
     firebaseAdminDb
       .collection("agent_profiles")
       .where("userId", "==", cleanUid)
       .get()
-      .catch(() => null),
+      .catch((err) => {
+        if (isFirestoreQuotaError(err)) throw err;
+        return null;
+      }),
     firebaseAdminDb
       .collection("warehouse_facilities")
       .where("managerUserId", "==", cleanUid)
       .get()
-      .catch(() => null),
+      .catch((err) => {
+        if (isFirestoreQuotaError(err)) throw err;
+        return null;
+      }),
   ]);
 
   for (const cid of coopInfo.cooperativeOrgIds) {
@@ -297,14 +310,11 @@ async function queryChunksByField(
   for (let i = 0; i < values.length; i += 10) {
     const chunk = values.slice(i, i + 10);
     if (chunk.length === 0) continue;
-    const snap = await firebaseAdminDb
-      .collection(collectionName)
-      .where(fieldName, "in", chunk)
-      .get()
-      .catch(() => null);
-    if (snap) {
-      docs.push(...snap.docs);
-    }
+    const snap =
+      chunk.length === 1
+        ? await firebaseAdminDb.collection(collectionName).where(fieldName, "==", chunk[0]).get()
+        : await firebaseAdminDb.collection(collectionName).where(fieldName, "in", chunk).get();
+    docs.push(...snap.docs);
   }
   return docs;
 }
@@ -341,16 +351,14 @@ export async function collectBuyerPriorSellerRelations(
       .collection("trades")
       .where("confirmedByBuyerUid", "==", cleanBuyerUid)
       .get()
-      .then((s) => s.docs)
-      .catch(() => [] as FirebaseFirestore.QueryDocumentSnapshot[]),
+      .then((s) => s.docs),
     queryChunksByField("purchaseOrders", "buyerId", buyerIdList),
     queryChunksByField("certificateTransfers", "destinationHolderId", buyerIdList),
     firebaseAdminDb
       .collection("certificateTransfers")
       .where("completedBy", "==", cleanBuyerUid)
       .get()
-      .then((s) => s.docs)
-      .catch(() => [] as FirebaseFirestore.QueryDocumentSnapshot[]),
+      .then((s) => s.docs),
     queryChunksByField("certificateHoldings", "holderId", buyerIdList),
   ]);
 
@@ -698,6 +706,10 @@ export async function collectBuyerPriorSellerRelations(
 /**
  * Checks whether a buyer has prior paid access OR a completed trade / PO /
  * completed certificate transfer with a specific seller (including entity aliases).
+ *
+ * Uses a fast targeted check for the specific listing (plus completed payment fallback)
+ * before falling back to prior-seller relation resolution, and never swallows real
+ * Firestore/quota errors as false negatives.
  */
 export async function verifyBuyerHasPriorSellerAccess(
   buyerUid: string,
@@ -712,16 +724,105 @@ export async function verifyBuyerHasPriorSellerAccess(
     return { hasAccess: false };
   }
 
-  const [relations, targetSellerAliases, listingSnap] = await Promise.all([
-    collectBuyerPriorSellerRelations(cleanBuyerUid),
+  // 1. Fast path: check direct paid access & completed payment proof on this exact listing
+  const buyerEntityIds = await resolveBuyerEntityIds(cleanBuyerUid);
+
+  if (cleanListingId) {
+    const directRefs = [
+      firebaseAdminDb.collection("sellerAccessRecords").doc(`SAR-${cleanListingId}-${cleanBuyerUid}`),
+      firebaseAdminDb.collection("sellerAccessRecords").doc(`acc_${cleanListingId}_${cleanBuyerUid}`),
+      firebaseAdminDb.collection("sellerAccessRecords").doc(`acc_${cleanListingId}-${cleanBuyerUid}`),
+    ];
+
+    const [directSnaps, listingAccessSnap, listingPaymentsSnap] = await Promise.all([
+      firebaseAdminDb.getAll(...directRefs),
+      firebaseAdminDb
+        .collection("sellerAccessRecords")
+        .where("listingId", "==", cleanListingId)
+        .get(),
+      firebaseAdminDb
+        .collection("payments")
+        .where("listingId", "==", cleanListingId)
+        .get()
+        .catch((err) => {
+          if (isFirestoreQuotaError(err)) throw err;
+          return null;
+        }),
+    ]);
+
+    for (const snap of [...directSnaps, ...listingAccessSnap.docs]) {
+      if (!snap.exists) continue;
+      const rec = snap.data() as SellerAccessRecord;
+      const matchesBuyer =
+        (rec.buyerUid && buyerEntityIds.has(rec.buyerUid)) ||
+        (rec.buyerId && buyerEntityIds.has(rec.buyerId));
+      if (matchesBuyer && isValidPaidAccessRecord(rec)) {
+        return { hasAccess: true, accessRecord: rec };
+      }
+    }
+
+    // Completed Flutterwave seller-info payment fallback proof for this exact listing
+    if (listingPaymentsSnap) {
+      for (const pSnap of listingPaymentsSnap.docs) {
+        const p = pSnap.data() as {
+          paymentId?: string;
+          paymentReference?: string;
+          listingId?: string;
+          lotId?: string;
+          buyerId?: string;
+          buyerUid?: string;
+          sellerHolderId?: string;
+          paymentPurpose?: string;
+          paymentStatus?: string;
+          amountPaid?: number;
+          amountCharged?: number;
+          currency?: string;
+          verifiedAt?: string;
+          createdAt?: string;
+        };
+        const matchesBuyer =
+          (p.buyerUid && buyerEntityIds.has(p.buyerUid)) ||
+          (p.buyerId && buyerEntityIds.has(p.buyerId));
+        if (
+          matchesBuyer &&
+          p.paymentPurpose === "SELLER_INFORMATION_ACCESS" &&
+          p.paymentStatus === "completed"
+        ) {
+          const fallbackAccessRecord: SellerAccessRecord = {
+            accessId: `SAR-${cleanListingId}-${cleanBuyerUid}`,
+            listingId: cleanListingId,
+            lotId: p.lotId,
+            buyerId: p.buyerId || cleanBuyerUid,
+            buyerUid: p.buyerUid || cleanBuyerUid,
+            sellerHolderId: p.sellerHolderId || cleanSellerId,
+            sellerId: p.sellerHolderId || cleanSellerId,
+            accessType: "flutterwave_seller_info_access",
+            paymentId: p.paymentId || pSnap.id,
+            paymentReference: p.paymentReference,
+            feePaid: Number(p.amountPaid ?? p.amountCharged ?? 0),
+            amountPaid: Number(p.amountPaid ?? p.amountCharged ?? 0),
+            currency: p.currency || "NGN",
+            accessStatus: "active",
+            accessGrantedAt: p.verifiedAt || p.createdAt || new Date().toISOString(),
+            createdAt: p.createdAt || new Date().toISOString(),
+          };
+          return { hasAccess: true, accessRecord: fallbackAccessRecord };
+        }
+      }
+    }
+  }
+
+  // 2. Check target seller aliases + buyer's prior paid access records before full multi-collection relation scan
+  const [targetSellerAliases, listingSnap, buyerAccessByUid, buyerAccessById] = await Promise.all([
     resolveSellerEntityAliases(cleanSellerId),
     cleanListingId
       ? firebaseAdminDb
           .collection("marketplaceListings")
           .doc(cleanListingId)
           .get()
-          .catch(() => null)
       : Promise.resolve(null),
+    queryChunksByField("sellerAccessRecords", "buyerUid", Array.from(buyerEntityIds)),
+    queryChunksByField("sellerAccessRecords", "buyerId", Array.from(buyerEntityIds)),
   ]);
 
   const listingData = listingSnap?.exists
@@ -729,7 +830,25 @@ export async function verifyBuyerHasPriorSellerAccess(
     : undefined;
   const listingCreatedByUid = listingData?.createdByUid?.trim();
 
-  // Check exact listing paid access record first
+  for (const d of [...buyerAccessByUid, ...buyerAccessById]) {
+    const rec = d.data() as SellerAccessRecord;
+    if (!isValidPaidAccessRecord(rec)) continue;
+    const recSellerId = (rec.sellerHolderId || rec.sellerId || "").trim();
+    if (
+      (recSellerId &&
+        (targetSellerAliases.allIds.has(recSellerId) ||
+          targetSellerAliases.uidIds.has(recSellerId))) ||
+      (listingCreatedByUid &&
+        targetSellerAliases.isOrgEntity &&
+        recSellerId === listingCreatedByUid)
+    ) {
+      return { hasAccess: true, accessRecord: rec };
+    }
+  }
+
+  // 3. Fallback: check prior completed trades, purchase orders, certificate transfers & holdings
+  const relations = await collectBuyerPriorSellerRelations(cleanBuyerUid);
+
   if (cleanListingId) {
     for (const rel of relations.sellerRelations) {
       if (
@@ -741,7 +860,6 @@ export async function verifyBuyerHasPriorSellerAccess(
     }
   }
 
-  // Check whether any prior seller relation overlaps with the target seller's aliases
   for (const rel of relations.sellerRelations) {
     const sharesSellerAlias = Array.from(targetSellerAliases.allIds).some(
       (id) => rel.sellerAliasIds.has(id) || rel.sellerUidIds.has(id)
@@ -750,8 +868,6 @@ export async function verifyBuyerHasPriorSellerAccess(
       return { hasAccess: true, accessRecord: rel.evidenceAccessRecord };
     }
 
-    // If an organization seller created this listing on behalf of an affiliated seller,
-    // allow buyers who already transacted with that same organization seller.
     if (
       listingCreatedByUid &&
       rel.isOrgSeller &&

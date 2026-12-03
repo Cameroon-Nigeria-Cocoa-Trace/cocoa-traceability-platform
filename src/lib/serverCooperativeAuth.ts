@@ -7,6 +7,66 @@ export interface CooperativeActorInfo {
   primaryOrgId?: string;
 }
 
+const AUTH_CACHE_TTL_MS = 15_000;
+const MAX_CACHE_ENTRIES = 500;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const adminCache = new Map<string, CacheEntry<boolean>>();
+const adminInFlight = new Map<string, Promise<boolean>>();
+
+const actorInfoCache = new Map<string, CacheEntry<CooperativeActorInfo>>();
+const actorInfoInFlight = new Map<string, Promise<CooperativeActorInfo>>();
+
+const farmerIdsCache = new Map<string, CacheEntry<string[]>>();
+const farmerIdsInFlight = new Map<string, Promise<string[]>>();
+
+const farmIdsCache = new Map<string, CacheEntry<string[]>>();
+const farmIdsInFlight = new Map<string, Promise<string[]>>();
+
+function getCached<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string
+): T | undefined {
+  const hit = cache.get(key);
+  if (!hit) return undefined;
+  if (Date.now() > hit.expiresAt) {
+    cache.delete(key);
+    return undefined;
+  }
+  return hit.value;
+}
+
+function setCached<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string,
+  value: T
+): void {
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { value, expiresAt: Date.now() + AUTH_CACHE_TTL_MS });
+}
+
+export function invalidateCooperativeAuthCache(userId?: string): void {
+  if (userId && userId.trim()) {
+    const clean = userId.trim();
+    adminCache.delete(clean);
+    actorInfoCache.delete(clean);
+    farmerIdsCache.delete(clean);
+    farmIdsCache.delete(clean);
+  } else {
+    adminCache.clear();
+    actorInfoCache.clear();
+    farmerIdsCache.clear();
+    farmIdsCache.clear();
+  }
+}
+
 /**
  * Checks if a user has platform administrator privileges via custom claims or admin documents.
  */
@@ -14,29 +74,42 @@ export async function isPlatformAdmin(userId: string): Promise<boolean> {
   if (!userId || !userId.trim()) return false;
   const cleanUid = userId.trim();
 
-  try {
-    const userRecord = await firebaseAdminAuth.getUser(cleanUid);
-    if (userRecord.customClaims?.admin === true) {
-      return true;
+  const cached = getCached(adminCache, cleanUid);
+  if (cached !== undefined) return cached;
+
+  const existingPromise = adminInFlight.get(cleanUid);
+  if (existingPromise) return existingPromise;
+
+  const promise = (async (): Promise<boolean> => {
+    try {
+      const [userRecord, adminDoc, userDoc] = await Promise.all([
+        firebaseAdminAuth.getUser(cleanUid).catch(() => null),
+        firebaseAdminDb.collection("admins").doc(cleanUid).get().catch(() => null),
+        firebaseAdminDb.collection("users").doc(cleanUid).get().catch(() => null),
+      ]);
+
+      let result = false;
+      if (userRecord?.customClaims?.admin === true) {
+        result = true;
+      } else if (adminDoc?.exists) {
+        result = true;
+      } else if (userDoc?.exists) {
+        const role = userDoc.data()?.role || userDoc.data()?.accountType;
+        if (role === "admin") result = true;
+      }
+
+      // Only cache if at least one DB/auth source answered without failing all lookups
+      if (userRecord !== null || adminDoc !== null || userDoc !== null) {
+        setCached(adminCache, cleanUid, result);
+      }
+      return result;
+    } finally {
+      adminInFlight.delete(cleanUid);
     }
-  } catch {
-    // Continue to database check
-  }
+  })();
 
-  try {
-    const adminDoc = await firebaseAdminDb.collection("admins").doc(cleanUid).get();
-    if (adminDoc.exists) return true;
-
-    const userDoc = await firebaseAdminDb.collection("users").doc(cleanUid).get();
-    if (userDoc.exists) {
-      const role = userDoc.data()?.role || userDoc.data()?.accountType;
-      if (role === "admin") return true;
-    }
-  } catch {
-    // Fails safe
-  }
-
-  return false;
+  adminInFlight.set(cleanUid, promise);
+  return promise;
 }
 
 /**
@@ -48,116 +121,140 @@ export async function getCooperativeActorInfo(userId: string): Promise<Cooperati
   }
   const cleanUid = userId.trim();
 
-  const isAdmin = await isPlatformAdmin(cleanUid);
+  const cached = getCached(actorInfoCache, cleanUid);
+  if (cached !== undefined) return cached;
 
-  const orgIds = new Set<string>();
-  let isCoop = false;
-  let primaryOrgId: string | undefined;
+  const existingPromise = actorInfoInFlight.get(cleanUid);
+  if (existingPromise) return existingPromise;
 
-  try {
-    // Check users collection
-    const userDoc = await firebaseAdminDb.collection("users").doc(cleanUid).get();
-    if (userDoc.exists) {
-      const uData = userDoc.data();
-      const role = uData?.role || uData?.accountType;
-      if (
-        role === "cooperative" ||
-        uData?.isCooperative === true ||
-        uData?.accountType === "cooperative"
-      ) {
+  const promise = (async (): Promise<CooperativeActorInfo> => {
+    try {
+      let hadQuotaOrDbError = false;
+      const trackErr = () => {
+        hadQuotaOrDbError = true;
+        return null;
+      };
+
+      const [
+        userRecord,
+        adminDoc,
+        userDoc,
+        profileSnap,
+        altProfileSnap,
+        queryProfileSnap,
+        coopCreatedSnap,
+        coopAdminSnap,
+        coopUserSnap,
+        orgCreatedSnap,
+        orgAdminSnap,
+        orgUserSnap,
+      ] = await Promise.all([
+        firebaseAdminAuth.getUser(cleanUid).catch(() => null),
+        firebaseAdminDb.collection("admins").doc(cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("users").doc(cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperative_profiles").doc(cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperative_profiles").doc(`coop_usr_${cleanUid}`).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperative_profiles").where("userId", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperatives").where("createdBy", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperatives").where("adminId", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperatives").where("userId", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperative_organizations").where("createdBy", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperative_organizations").where("adminId", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperative_organizations").where("userId", "==", cleanUid).get().catch(trackErr),
+      ]);
+
+      const uData = userDoc && userDoc.exists ? userDoc.data() : undefined;
+      const roleFromUser = uData?.role || uData?.accountType;
+      const isAdmin =
+        userRecord?.customClaims?.admin === true ||
+        Boolean(adminDoc?.exists) ||
+        roleFromUser === "admin";
+
+      if (userRecord !== null || adminDoc !== null || userDoc !== null) {
+        setCached(adminCache, cleanUid, isAdmin);
+      }
+
+      const orgIds = new Set<string>();
+      let isCoop = false;
+      let primaryOrgId: string | undefined;
+
+      if (uData) {
+        if (
+          roleFromUser === "cooperative" ||
+          uData.isCooperative === true ||
+          uData.accountType === "cooperative"
+        ) {
+          isCoop = true;
+          orgIds.add(cleanUid);
+        }
+        if (uData.cooperativeOrgId) {
+          orgIds.add(String(uData.cooperativeOrgId));
+          primaryOrgId = String(uData.cooperativeOrgId);
+        }
+        if (uData.cooperativeId) {
+          orgIds.add(String(uData.cooperativeId));
+        }
+        if (uData.organizationId) {
+          orgIds.add(String(uData.organizationId));
+        }
+      }
+
+      for (const snap of [profileSnap, altProfileSnap, ...(queryProfileSnap?.docs || [])]) {
+        if (!snap || !snap.exists) continue;
+        const pData = snap.data();
         isCoop = true;
-        // The user ID itself can act as a direct cooperative holder ID
+        orgIds.add(cleanUid);
+        if (pData?.cooperativeOrgId) {
+          orgIds.add(String(pData.cooperativeOrgId));
+          if (!primaryOrgId) primaryOrgId = String(pData.cooperativeOrgId);
+        }
+      }
+
+      for (const snap of [coopCreatedSnap, coopAdminSnap, coopUserSnap]) {
+        if (!snap) continue;
+        snap.forEach((doc) => {
+          isCoop = true;
+          orgIds.add(doc.id);
+          const data = doc.data();
+          if (data?.id) orgIds.add(String(data.id));
+          if (!primaryOrgId) primaryOrgId = doc.id;
+        });
+      }
+
+      for (const snap of [orgCreatedSnap, orgAdminSnap, orgUserSnap]) {
+        if (!snap) continue;
+        snap.forEach((doc) => {
+          isCoop = true;
+          orgIds.add(doc.id);
+          const data = doc.data();
+          const resolvedId = data?.id ? String(data.id) : doc.id;
+          orgIds.add(resolvedId);
+          if (!primaryOrgId) primaryOrgId = resolvedId;
+        });
+      }
+
+      if (isCoop) {
         orgIds.add(cleanUid);
       }
-      if (uData?.cooperativeOrgId) {
-        orgIds.add(String(uData.cooperativeOrgId));
-        primaryOrgId = String(uData.cooperativeOrgId);
+
+      const info: CooperativeActorInfo = {
+        isCooperative: isCoop,
+        isAdmin,
+        cooperativeOrgIds: Array.from(orgIds),
+        primaryOrgId,
+      };
+
+      if (!hadQuotaOrDbError) {
+        setCached(actorInfoCache, cleanUid, info);
       }
-      if (uData?.cooperativeId) {
-        orgIds.add(String(uData.cooperativeId));
-      }
-      if (uData?.organizationId) {
-        orgIds.add(String(uData.organizationId));
-      }
+      return info;
+    } finally {
+      actorInfoInFlight.delete(cleanUid);
     }
-  } catch {
-    // Continue
-  }
+  })();
 
-  try {
-    // Check cooperative_profiles collection (by UID, coop_usr_UID, or userId field)
-    const [profileSnap, altProfileSnap, queryProfileSnap] = await Promise.all([
-      firebaseAdminDb.collection("cooperative_profiles").doc(cleanUid).get(),
-      firebaseAdminDb.collection("cooperative_profiles").doc(`coop_usr_${cleanUid}`).get(),
-      firebaseAdminDb.collection("cooperative_profiles").where("userId", "==", cleanUid).get(),
-    ]);
-
-    for (const snap of [profileSnap, altProfileSnap, ...queryProfileSnap.docs]) {
-      if (!snap.exists) continue;
-      const pData = snap.data();
-      isCoop = true;
-      orgIds.add(cleanUid);
-      if (pData?.cooperativeOrgId) {
-        orgIds.add(String(pData.cooperativeOrgId));
-        if (!primaryOrgId) primaryOrgId = String(pData.cooperativeOrgId);
-      }
-    }
-  } catch {
-    // Continue
-  }
-
-  try {
-    // Check cooperatives or cooperative_organizations created by, administered by, or linked to user
-    const [
-      coopCreatedSnap,
-      coopAdminSnap,
-      coopUserSnap,
-      orgCreatedSnap,
-      orgAdminSnap,
-      orgUserSnap,
-    ] = await Promise.all([
-      firebaseAdminDb.collection("cooperatives").where("createdBy", "==", cleanUid).get(),
-      firebaseAdminDb.collection("cooperatives").where("adminId", "==", cleanUid).get(),
-      firebaseAdminDb.collection("cooperatives").where("userId", "==", cleanUid).get(),
-      firebaseAdminDb.collection("cooperative_organizations").where("createdBy", "==", cleanUid).get(),
-      firebaseAdminDb.collection("cooperative_organizations").where("adminId", "==", cleanUid).get(),
-      firebaseAdminDb.collection("cooperative_organizations").where("userId", "==", cleanUid).get(),
-    ]);
-
-    for (const snap of [coopCreatedSnap, coopAdminSnap, coopUserSnap]) {
-      snap.forEach((doc) => {
-        isCoop = true;
-        orgIds.add(doc.id);
-        const data = doc.data();
-        if (data?.id) orgIds.add(String(data.id));
-        if (!primaryOrgId) primaryOrgId = doc.id;
-      });
-    }
-
-    for (const snap of [orgCreatedSnap, orgAdminSnap, orgUserSnap]) {
-      snap.forEach((doc) => {
-        isCoop = true;
-        orgIds.add(doc.id);
-        const data = doc.data();
-        const resolvedId = data?.id ? String(data.id) : doc.id;
-        orgIds.add(resolvedId);
-        if (!primaryOrgId) primaryOrgId = resolvedId;
-      });
-    }
-  } catch {
-    // Continue
-  }
-
-  if (isCoop) {
-    orgIds.add(cleanUid);
-  }
-
-  return {
-    isCooperative: isCoop,
-    isAdmin,
-    cooperativeOrgIds: Array.from(orgIds),
-    primaryOrgId,
-  };
+  actorInfoInFlight.set(cleanUid, promise);
+  return promise;
 }
 
 function isInactiveAssociationStatus(status: unknown): boolean {
@@ -468,98 +565,94 @@ export async function isCooperativeAuthorizedForHolding(
   return false;
 }
 
+async function queryAdminInChunks(
+  collectionName: string,
+  field: string,
+  ids: string[]
+): Promise<FirebaseFirestore.QueryDocumentSnapshot[]> {
+  const docs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+  for (let i = 0; i < ids.length; i += 10) {
+    const chunk = ids.slice(i, i + 10);
+    if (chunk.length === 0) continue;
+    const snap =
+      chunk.length === 1
+        ? await firebaseAdminDb.collection(collectionName).where(field, "==", chunk[0]).get()
+        : await firebaseAdminDb.collection(collectionName).where(field, "in", chunk).get();
+    docs.push(...snap.docs);
+  }
+  return docs;
+}
+
 /**
  * Retrieves all affiliated member farmer IDs for a cooperative actor.
  */
 export async function getAffiliatedFarmerIds(actorUserId: string): Promise<string[]> {
   const cleanActor = actorUserId.trim();
-  const actorInfo = await getCooperativeActorInfo(cleanActor);
-  if (!actorInfo.isCooperative && actorInfo.cooperativeOrgIds.length === 0) {
-    return [];
-  }
+  if (!cleanActor) return [];
 
-  const coopIds = Array.from(new Set<string>([cleanActor, ...actorInfo.cooperativeOrgIds]));
-  const farmerIds = new Set<string>();
+  const cached = getCached(farmerIdsCache, cleanActor);
+  if (cached !== undefined) return cached;
 
-  try {
-    // 1. Query farmerCooperativeAssociations
-    const assocSnaps = await Promise.all([
-      ...coopIds.map((id) =>
-        firebaseAdminDb
-          .collection("farmerCooperativeAssociations")
-          .where("cooperativeUserId", "==", id)
-          .get()
-      ),
-      ...coopIds.map((id) =>
-        firebaseAdminDb
-          .collection("farmerCooperativeAssociations")
-          .where("cooperativeOrgId", "==", id)
-          .get()
-      ),
-      ...coopIds.map((id) =>
-        firebaseAdminDb
-          .collection("farmerCooperativeAssociations")
-          .where("cooperativeId", "==", id)
-          .get()
-      ),
-    ]);
+  const existingPromise = farmerIdsInFlight.get(cleanActor);
+  if (existingPromise) return existingPromise;
 
-    for (const snap of assocSnaps) {
-      snap.forEach((doc) => {
-        const d = doc.data();
-        if (isInactiveAssociationStatus(d.status)) return;
-        if (d.farmerId) farmerIds.add(d.farmerId);
-      });
+  const promise = (async (): Promise<string[]> => {
+    try {
+      const actorInfo = await getCooperativeActorInfo(cleanActor);
+      if (!actorInfo.isCooperative && actorInfo.cooperativeOrgIds.length === 0) {
+        setCached(farmerIdsCache, cleanActor, []);
+        return [];
+      }
+
+      const coopIds = Array.from(new Set<string>([cleanActor, ...actorInfo.cooperativeOrgIds]));
+      const farmerIds = new Set<string>();
+
+      try {
+        const [
+          assocUserDocs,
+          assocOrgDocs,
+          assocCoopDocs,
+          memOrgDocs,
+          memCoopDocs,
+          farmUserDocs,
+          farmOrgDocs,
+          farmCoopDocs,
+        ] = await Promise.all([
+          queryAdminInChunks("farmerCooperativeAssociations", "cooperativeUserId", coopIds),
+          queryAdminInChunks("farmerCooperativeAssociations", "cooperativeOrgId", coopIds),
+          queryAdminInChunks("farmerCooperativeAssociations", "cooperativeId", coopIds),
+          queryAdminInChunks("cooperative_memberships", "cooperativeOrgId", coopIds),
+          queryAdminInChunks("cooperative_memberships", "cooperativeId", coopIds),
+          queryAdminInChunks("farms", "cooperativeUserId", coopIds),
+          queryAdminInChunks("farms", "cooperativeOrgId", coopIds),
+          queryAdminInChunks("farms", "cooperativeId", coopIds),
+        ]);
+
+        for (const doc of [...assocUserDocs, ...assocOrgDocs, ...assocCoopDocs, ...memOrgDocs, ...memCoopDocs]) {
+          const d = doc.data();
+          if (isInactiveAssociationStatus(d.status)) continue;
+          if (d.farmerId) farmerIds.add(d.farmerId);
+        }
+
+        for (const doc of [...farmUserDocs, ...farmOrgDocs, ...farmCoopDocs]) {
+          const fid = doc.data().farmerId;
+          if (fid) farmerIds.add(fid);
+        }
+
+        const result = Array.from(farmerIds);
+        setCached(farmerIdsCache, cleanActor, result);
+        return result;
+      } catch (err) {
+        console.warn("Error resolving affiliated farmer IDs for cooperative:", err);
+        return Array.from(farmerIds);
+      }
+    } finally {
+      farmerIdsInFlight.delete(cleanActor);
     }
+  })();
 
-    // 2. Query cooperative_memberships
-    const memSnaps = await Promise.all([
-      ...coopIds.map((id) =>
-        firebaseAdminDb
-          .collection("cooperative_memberships")
-          .where("cooperativeOrgId", "==", id)
-          .get()
-      ),
-      ...coopIds.map((id) =>
-        firebaseAdminDb
-          .collection("cooperative_memberships")
-          .where("cooperativeId", "==", id)
-          .get()
-      ),
-    ]);
-
-    for (const snap of memSnaps) {
-      snap.forEach((doc) => {
-        const d = doc.data();
-        if (isInactiveAssociationStatus(d.status)) return;
-        if (d.farmerId) farmerIds.add(d.farmerId);
-      });
-    }
-
-    // 3. Query farms affiliated with this cooperative
-    const farmSnaps = await Promise.all([
-      ...coopIds.map((id) =>
-        firebaseAdminDb.collection("farms").where("cooperativeUserId", "==", id).get()
-      ),
-      ...coopIds.map((id) =>
-        firebaseAdminDb.collection("farms").where("cooperativeOrgId", "==", id).get()
-      ),
-      ...coopIds.map((id) =>
-        firebaseAdminDb.collection("farms").where("cooperativeId", "==", id).get()
-      ),
-    ]);
-
-    for (const snap of farmSnaps) {
-      snap.forEach((doc) => {
-        const fid = doc.data().farmerId;
-        if (fid) farmerIds.add(fid);
-      });
-    }
-  } catch (err) {
-    console.warn("Error resolving affiliated farmer IDs for cooperative:", err);
-  }
-
-  return Array.from(farmerIds);
+  farmerIdsInFlight.set(cleanActor, promise);
+  return promise;
 }
 
 /**
@@ -567,50 +660,56 @@ export async function getAffiliatedFarmerIds(actorUserId: string): Promise<strin
  */
 export async function getAffiliatedFarmIds(actorUserId: string): Promise<string[]> {
   const cleanActor = actorUserId.trim();
-  const actorInfo = await getCooperativeActorInfo(cleanActor);
-  if (!actorInfo.isCooperative && actorInfo.cooperativeOrgIds.length === 0) {
-    return [];
-  }
+  if (!cleanActor) return [];
 
-  const coopIds = Array.from(new Set<string>([cleanActor, ...actorInfo.cooperativeOrgIds]));
-  const farmIds = new Set<string>();
+  const cached = getCached(farmIdsCache, cleanActor);
+  if (cached !== undefined) return cached;
 
-  try {
-    // 1. Direct cooperative links on farms
-    const farmSnaps = await Promise.all([
-      ...coopIds.map((id) =>
-        firebaseAdminDb.collection("farms").where("cooperativeUserId", "==", id).get()
-      ),
-      ...coopIds.map((id) =>
-        firebaseAdminDb.collection("farms").where("cooperativeOrgId", "==", id).get()
-      ),
-      ...coopIds.map((id) =>
-        firebaseAdminDb.collection("farms").where("cooperativeId", "==", id).get()
-      ),
-    ]);
+  const existingPromise = farmIdsInFlight.get(cleanActor);
+  if (existingPromise) return existingPromise;
 
-    for (const snap of farmSnaps) {
-      snap.forEach((doc) => farmIds.add(doc.id));
+  const promise = (async (): Promise<string[]> => {
+    try {
+      const actorInfo = await getCooperativeActorInfo(cleanActor);
+      if (!actorInfo.isCooperative && actorInfo.cooperativeOrgIds.length === 0) {
+        setCached(farmIdsCache, cleanActor, []);
+        return [];
+      }
+
+      const coopIds = Array.from(new Set<string>([cleanActor, ...actorInfo.cooperativeOrgIds]));
+      const farmIds = new Set<string>();
+
+      try {
+        const [farmUserDocs, farmOrgDocs, farmCoopDocs, memberFarmerIds] = await Promise.all([
+          queryAdminInChunks("farms", "cooperativeUserId", coopIds),
+          queryAdminInChunks("farms", "cooperativeOrgId", coopIds),
+          queryAdminInChunks("farms", "cooperativeId", coopIds),
+          getAffiliatedFarmerIds(cleanActor),
+        ]);
+
+        for (const doc of [...farmUserDocs, ...farmOrgDocs, ...farmCoopDocs]) {
+          farmIds.add(doc.id);
+        }
+
+        if (memberFarmerIds.length > 0) {
+          const farmerFarmDocs = await queryAdminInChunks("farms", "farmerId", memberFarmerIds);
+          for (const doc of farmerFarmDocs) {
+            farmIds.add(doc.id);
+          }
+        }
+
+        const result = Array.from(farmIds);
+        setCached(farmIdsCache, cleanActor, result);
+        return result;
+      } catch (err) {
+        console.warn("Error resolving affiliated farm IDs for cooperative:", err);
+        return Array.from(farmIds);
+      }
+    } finally {
+      farmIdsInFlight.delete(cleanActor);
     }
+  })();
 
-    // 2. Farms belonging to affiliated farmers
-    const memberFarmerIds = await getAffiliatedFarmerIds(cleanActor);
-    const chunkedFarmers: string[][] = [];
-    for (let i = 0; i < memberFarmerIds.length; i += 10) {
-      chunkedFarmers.push(memberFarmerIds.slice(i, i + 10));
-    }
-
-    for (const chunk of chunkedFarmers) {
-      if (chunk.length === 0) continue;
-      const snap = await firebaseAdminDb
-        .collection("farms")
-        .where("farmerId", "in", chunk)
-        .get();
-      snap.forEach((doc) => farmIds.add(doc.id));
-    }
-  } catch (err) {
-    console.warn("Error resolving affiliated farm IDs for cooperative:", err);
-  }
-
-  return Array.from(farmIds);
+  farmIdsInFlight.set(cleanActor, promise);
+  return promise;
 }

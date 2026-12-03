@@ -536,177 +536,167 @@ function CooperativeDashboardContent() {
       const memberFarmerIds = Array.from(new Set(finalAssocsList.map((a) => a.farmerId)));
       const delegatedFarmIds = Array.from(new Set(finalFarmsList.map((f) => f.id)));
 
-      // 6. Query Productions & Seasonal Records
-      const loadedProds: ProductionRecord[] = [];
-      try {
-        const prodSnap = await getDocs(collection(db, "productions"));
-        prodSnap.forEach((d) => {
-          const data = { ...d.data(), productionRecordId: d.id } as ProductionRecord;
-          if (
-            memberFarmerIds.includes(data.createdBy) ||
-            memberFarmerIds.includes((data as any).farmerId) ||
-            delegatedFarmIds.includes(data.farmId)
-          ) {
-            loadedProds.push(data);
+      const queryClientInChunks = async (
+        colName: string,
+        fieldName: string,
+        values: string[]
+      ) => {
+        const cleanValues = Array.from(new Set(values.filter(Boolean)));
+        if (cleanValues.length === 0) return [];
+        const allDocs: any[] = [];
+        for (let i = 0; i < cleanValues.length; i += 10) {
+          const chunk = cleanValues.slice(i, i + 10);
+          try {
+            const snap = await getDocs(
+              query(
+                collection(db, colName),
+                chunk.length === 1 ? where(fieldName, "==", chunk[0]) : where(fieldName, "in", chunk)
+              )
+            );
+            allDocs.push(...snap.docs);
+          } catch {
+            // Skip failed chunk
           }
-        });
-        const recSnap = await getDocs(collection(db, "productionRecords"));
-        recSnap.forEach((d) => {
-          const data = { ...d.data(), productionRecordId: d.id } as ProductionRecord;
-          if (
-            memberFarmerIds.includes(data.createdBy) ||
-            memberFarmerIds.includes((data as any).farmerId) ||
-            delegatedFarmIds.includes(data.farmId)
-          ) {
-            if (!loadedProds.some((p) => p.productionRecordId === data.productionRecordId)) {
-              loadedProds.push(data);
-            }
-          }
-        });
-      } catch (pErr) {
-        console.warn("Could not load productions:", pErr);
-      }
-      setProductions(loadedProds);
+        }
+        return allDocs;
+      };
 
-      // 7. Query Harvests
-      const loadedHarvests: Harvest[] = [];
-      try {
-        const harvSnap = await getDocs(collection(db, "harvests"));
-        harvSnap.forEach((d) => {
-          const data = { ...d.data(), harvestId: d.id } as Harvest;
-          if (
-            memberFarmerIds.includes(data.createdBy) ||
-            memberFarmerIds.includes((data as any).farmerId) ||
-            delegatedFarmIds.includes(data.farmId) ||
-            candidateCoopIds.includes((data as any).cooperativeOrgId)
-          ) {
-            loadedHarvests.push(data);
-          }
-        });
-      } catch (hErr) {
-        console.warn("Could not load harvests:", hErr);
-      }
-      setHarvests(loadedHarvests);
+      const actorToken = user ? await user.getIdToken().catch(() => null) : null;
 
-      // 8. Query Cocoa Lots
-      const loadedLots: CocoaLot[] = [];
-      try {
-        const lotsSnap = await getDocs(collection(db, "cocoaLots"));
-        lotsSnap.forEach((d) => {
-          const data = { ...d.data(), lotId: d.id } as CocoaLot;
-          if (
-            memberFarmerIds.includes(data.createdBy) ||
-            memberFarmerIds.includes((data as any).farmerId) ||
-            delegatedFarmIds.includes(data.farmId)
-          ) {
-            loadedLots.push(data);
-          }
-        });
-        const legacyLotsSnap = await getDocs(collection(db, "lots"));
-        legacyLotsSnap.forEach((d) => {
+      const [
+        prodByCreator,
+        prodByFarmer,
+        prodByFarm,
+        recByCreator,
+        recByFarmer,
+        recByFarm,
+        harvByCreator,
+        harvByFarmer,
+        harvByFarm,
+        harvByCoop,
+        lotsByCreator,
+        lotsByFarmer,
+        lotsByFarm,
+        legacyByCreator,
+        legacyByFarmer,
+        legacyByFarm,
+        certByHolder,
+        certByFarmer,
+        certByFarm,
+        certByCoop,
+        appByApplicant,
+        appByFarmer,
+        appByFarm,
+        appByTargetCoop,
+        tradesJson,
+      ] = await Promise.all([
+        queryClientInChunks("productions", "createdBy", memberFarmerIds),
+        queryClientInChunks("productions", "farmerId", memberFarmerIds),
+        queryClientInChunks("productions", "farmId", delegatedFarmIds),
+        queryClientInChunks("productionRecords", "createdBy", memberFarmerIds),
+        queryClientInChunks("productionRecords", "farmerId", memberFarmerIds),
+        queryClientInChunks("productionRecords", "farmId", delegatedFarmIds),
+        queryClientInChunks("harvests", "createdBy", memberFarmerIds),
+        queryClientInChunks("harvests", "farmerId", memberFarmerIds),
+        queryClientInChunks("harvests", "farmId", delegatedFarmIds),
+        queryClientInChunks("harvests", "cooperativeOrgId", candidateCoopIds),
+        queryClientInChunks("cocoaLots", "createdBy", memberFarmerIds),
+        queryClientInChunks("cocoaLots", "farmerId", memberFarmerIds),
+        queryClientInChunks("cocoaLots", "farmId", delegatedFarmIds),
+        queryClientInChunks("lots", "createdBy", memberFarmerIds),
+        queryClientInChunks("lots", "farmerId", memberFarmerIds),
+        queryClientInChunks("lots", "farmId", delegatedFarmIds),
+        queryClientInChunks("certificates", "holderId", [...memberFarmerIds, ...candidateCoopIds]),
+        queryClientInChunks("certificates", "farmerId", memberFarmerIds),
+        queryClientInChunks("certificates", "farmId", delegatedFarmIds),
+        queryClientInChunks("certificates", "cooperativeId", candidateCoopIds),
+        queryClientInChunks("certificateApplications", "applicantId", [...memberFarmerIds, ...candidateCoopIds]),
+        queryClientInChunks("certificateApplications", "farmerId", memberFarmerIds),
+        queryClientInChunks("certificateApplications", "farmId", delegatedFarmIds),
+        queryClientInChunks("certificateApplications", "targetCooperativeOrgId", candidateCoopIds),
+        actorToken
+          ? fetch("/api/marketplace/trades", {
+              headers: { Authorization: `Bearer ${actorToken}` },
+            })
+              .then((r) => r.json().catch(() => ({})))
+              .catch(() => ({}))
+          : Promise.resolve({}),
+      ]);
+
+      // 6. Deduplicate Productions
+      const prodsMap = new Map<string, ProductionRecord>();
+      for (const d of [...prodByCreator, ...prodByFarmer, ...prodByFarm, ...recByCreator, ...recByFarmer, ...recByFarm]) {
+        if (!prodsMap.has(d.id)) {
+          prodsMap.set(d.id, { ...d.data(), productionRecordId: d.id } as ProductionRecord);
+        }
+      }
+      setProductions(Array.from(prodsMap.values()));
+
+      // 7. Deduplicate Harvests
+      const harvestsMap = new Map<string, Harvest>();
+      for (const d of [...harvByCreator, ...harvByFarmer, ...harvByFarm, ...harvByCoop]) {
+        if (!harvestsMap.has(d.id)) {
+          harvestsMap.set(d.id, { ...d.data(), harvestId: d.id } as Harvest);
+        }
+      }
+      setHarvests(Array.from(harvestsMap.values()));
+
+      // 8. Deduplicate Cocoa Lots
+      const lotsMap = new Map<string, CocoaLot>();
+      for (const d of [...lotsByCreator, ...lotsByFarmer, ...lotsByFarm]) {
+        if (!lotsMap.has(d.id)) {
+          lotsMap.set(d.id, { ...d.data(), lotId: d.id } as CocoaLot);
+        }
+      }
+      for (const d of [...legacyByCreator, ...legacyByFarmer, ...legacyByFarm]) {
+        if (!lotsMap.has(d.id)) {
           const data = { ...d.data(), lotId: d.id } as any;
-          if (
-            memberFarmerIds.includes(data.createdBy) ||
-            memberFarmerIds.includes(data.farmerId) ||
-            delegatedFarmIds.includes(data.farmId)
-          ) {
-            if (!loadedLots.some((l) => l.lotId === data.lotId)) {
-              loadedLots.push({
-                lotId: data.lotId,
-                lotNumber: data.lotNumber || `LOT-${data.lotId.slice(-6)}`,
-                farmId: data.farmId,
-                productionRecordId: data.productionRecordId || "",
-                harvestId: data.harvestId || "",
-                originCountry: "Cameroon",
-                productionPeriod: data.productionPeriod || "Season 2026",
-                productionDate: data.productionDate || data.createdAt || new Date().toISOString(),
-                quantityKg: data.quantityKg || data.quantity || 0,
-                availableQuantityKg: data.availableQuantityKg ?? data.quantityKg ?? 0,
-                pricePerKg: data.pricePerKg || 0,
-                currency: data.currency || "XAF",
-                qualityGrade: data.qualityGrade || "Grade 1 Export",
-                cocoaImage: data.cocoaImage || { url: "", publicId: "img", secureUrl: "" },
-                lotStatus: data.lotStatus || "created",
-                createdBy: data.createdBy || "",
-                createdAt: data.createdAt || new Date().toISOString(),
-                updatedAt: data.updatedAt || new Date().toISOString(),
-              });
-            }
-          }
-        });
-      } catch (lErr) {
-        console.warn("Could not load cocoa lots:", lErr);
-      }
-      setLots(loadedLots);
-
-      // 9. Query Certificates & Applications
-      const loadedCerts: TraceCertificate[] = [];
-      const loadedApps: CertificateApplication[] = [];
-      try {
-        const certSnap = await getDocs(collection(db, "certificates"));
-        certSnap.forEach((d) => {
-          const data = { ...d.data(), certificateId: d.id } as TraceCertificate;
-          if (
-            memberFarmerIds.includes(data.holderId || "") ||
-            memberFarmerIds.includes((data as any).farmerId || "") ||
-            delegatedFarmIds.includes(data.farmId) ||
-            candidateCoopIds.includes(data.holderId || "") ||
-            candidateCoopIds.includes((data as any).cooperativeId || "")
-          ) {
-            loadedCerts.push(data);
-          }
-        });
-
-        const appSnap = await getDocs(collection(db, "certificateApplications"));
-        appSnap.forEach((d) => {
-          const data = { ...d.data(), applicationId: d.id } as CertificateApplication;
-          if (
-            memberFarmerIds.includes(data.applicantId) ||
-            memberFarmerIds.includes((data as any).farmerId || "") ||
-            delegatedFarmIds.includes(data.farmId) ||
-            candidateCoopIds.includes(data.targetCooperativeOrgId || "") ||
-            candidateCoopIds.includes(data.applicantId)
-          ) {
-            loadedApps.push(data);
-          }
-        });
-      } catch (cErr) {
-        console.warn("Could not load certificates:", cErr);
-      }
-      setCertificates(loadedCerts);
-      setApplications(loadedApps);
-
-      // 10. Query Trades
-      const loadedTrades: TradeRecord[] = [];
-      try {
-        const tradeSnap = await getDocs(collection(db, "trades"));
-        tradeSnap.forEach((d) => {
-          const data = { ...d.data(), tradeId: d.id } as TradeRecord;
-          if (
-            memberFarmerIds.includes(data.sellerId) ||
-            memberFarmerIds.includes(data.sellerHolderId) ||
-            candidateCoopIds.includes(data.sellerId) ||
-            candidateCoopIds.includes(data.sellerHolderId)
-          ) {
-            loadedTrades.push(data);
-          }
-        });
-      } catch (tErr) {
-        console.warn("Could not load trades from Firestore:", tErr);
-      }
-      try {
-        const tradesRes = await fetch("/api/marketplace/trades");
-        const tradesJson = await tradesRes.json().catch(() => ({}));
-        if (tradesJson.success && Array.isArray(tradesJson.trades)) {
-          tradesJson.trades.forEach((t: TradeRecord) => {
-            if (!loadedTrades.some((existing) => existing.tradeId === t.tradeId)) {
-              loadedTrades.push(t);
-            }
+          lotsMap.set(d.id, {
+            lotId: data.lotId,
+            lotNumber: data.lotNumber || `LOT-${data.lotId.slice(-6)}`,
+            farmId: data.farmId,
+            productionRecordId: data.productionRecordId || "",
+            harvestId: data.harvestId || "",
+            originCountry: "Cameroon",
+            productionPeriod: data.productionPeriod || "Season 2026",
+            productionDate: data.productionDate || data.createdAt || new Date().toISOString(),
+            quantityKg: data.quantityKg || data.quantity || 0,
+            availableQuantityKg: data.availableQuantityKg ?? data.quantityKg ?? 0,
+            pricePerKg: data.pricePerKg || 0,
+            currency: data.currency || "XAF",
+            qualityGrade: data.qualityGrade || "Grade 1 Export",
+            cocoaImage: data.cocoaImage || { url: "", publicId: "img", secureUrl: "" },
+            lotStatus: data.lotStatus || "created",
+            createdBy: data.createdBy || "",
+            createdAt: data.createdAt || new Date().toISOString(),
+            updatedAt: data.updatedAt || new Date().toISOString(),
           });
         }
-      } catch {
-        // Continue
       }
+      setLots(Array.from(lotsMap.values()));
+
+      // 9. Deduplicate Certificates & Applications
+      const certsMap = new Map<string, TraceCertificate>();
+      for (const d of [...certByHolder, ...certByFarmer, ...certByFarm, ...certByCoop]) {
+        if (!certsMap.has(d.id)) {
+          certsMap.set(d.id, { ...d.data(), certificateId: d.id } as TraceCertificate);
+        }
+      }
+      setCertificates(Array.from(certsMap.values()));
+
+      const appsMap = new Map<string, CertificateApplication>();
+      for (const d of [...appByApplicant, ...appByFarmer, ...appByFarm, ...appByTargetCoop]) {
+        if (!appsMap.has(d.id)) {
+          appsMap.set(d.id, { ...d.data(), applicationId: d.id } as CertificateApplication);
+        }
+      }
+      setApplications(Array.from(appsMap.values()));
+
+      // 10. Trades (scoped via authenticated /api/marketplace/trades endpoint)
+      const loadedTrades: TradeRecord[] =
+        tradesJson && tradesJson.success && Array.isArray(tradesJson.trades)
+          ? tradesJson.trades
+          : [];
       setTrades(loadedTrades);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));

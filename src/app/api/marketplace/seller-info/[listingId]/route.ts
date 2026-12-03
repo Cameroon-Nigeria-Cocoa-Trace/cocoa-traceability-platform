@@ -6,6 +6,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSellerInfoForListing } from "@/services/tradeService";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
+import { isFirestoreQuotaError, getFirestoreQuotaMessage } from "@/lib/firestoreError";
 
 export async function GET(
   req: NextRequest,
@@ -25,6 +26,13 @@ export async function GET(
 
     return NextResponse.json({ success: true, sellerInfo });
   } catch (error: unknown) {
+    if (isFirestoreQuotaError(error)) {
+      return NextResponse.json(
+        { success: false, error: getFirestoreQuotaMessage() },
+        { status: 429 }
+      );
+    }
+
     const message = error instanceof Error ? error.message : "Internal Server Error";
     const status = message.includes("Access Denied") || message.includes("403")
       ? 403

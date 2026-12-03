@@ -5,10 +5,28 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { listTrades } from "@/services/tradeService";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import { TradeRecord, TradeStatus } from "@/types/traceability";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
+import { getAffiliatedFarmerIds, getCooperativeActorInfo } from "@/lib/serverCooperativeAuth";
+import { getFirestoreQuotaMessage, isFirestoreQuotaError } from "@/lib/firestoreError";
+
+async function queryTradesInChunks(
+  field: string,
+  values: string[]
+): Promise<FirebaseFirestore.QueryDocumentSnapshot[]> {
+  const docs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+  for (let i = 0; i < values.length; i += 10) {
+    const chunk = values.slice(i, i + 10);
+    if (chunk.length === 0) continue;
+    const snap =
+      chunk.length === 1
+        ? await firebaseAdminDb.collection("trades").where(field, "==", chunk[0]).get()
+        : await firebaseAdminDb.collection("trades").where(field, "in", chunk).get();
+    docs.push(...snap.docs);
+  }
+  return docs;
+}
 
 export async function GET(req: NextRequest) {
   let user: AuthenticatedUser;
@@ -28,51 +46,68 @@ export async function GET(req: NextRequest) {
     const sellerHolderId = searchParams.get("sellerHolderId") || undefined;
     const buyerId = searchParams.get("buyerId") || undefined;
 
-    let trades: TradeRecord[] = [];
-    try {
-      trades = await listTrades({
-        lotId,
-        certificateId,
-        tradeStatus,
-        sellerHolderId: sellerHolderId || (role === "seller" ? user.userId : undefined),
-        buyerId: buyerId || (role === "buyer" ? user.userId : undefined),
-      });
-    } catch {
-      // Fallback to firebaseAdminDb if client SDK list meets unauthenticated server context
-      let q: FirebaseFirestore.Query = firebaseAdminDb.collection("trades");
-      if (lotId) q = q.where("lotId", "==", lotId);
-      if (certificateId) q = q.where("certificateId", "==", certificateId);
-      if (tradeStatus) q = q.where("tradeStatus", "==", tradeStatus);
-      const snap = await q.get();
-      trades = snap.docs.map((d) => d.data() as TradeRecord);
-    }
-
-    // If no specific role is specified and neither buyerId nor sellerHolderId was passed,
-    // filter to trades where the user is either buyer OR seller/sellerHolder (or affiliated cooperative)
-    const {
-      getAffiliatedFarmerIds,
-      getCooperativeActorInfo,
-    } = await import("@/lib/serverCooperativeAuth");
-
     const actorInfo = await getCooperativeActorInfo(user.userId);
-    const accessibleEntities = new Set<string>([user.userId]);
-    if (actorInfo.isCooperative || actorInfo.cooperativeOrgIds.length > 0) {
-      actorInfo.cooperativeOrgIds.forEach((id) => accessibleEntities.add(id));
-      const memberFarmerIds = await getAffiliatedFarmerIds(user.userId);
-      memberFarmerIds.forEach((id) => accessibleEntities.add(id));
+    const buyerEntityList = Array.from(
+      new Set<string>([user.userId, ...actorInfo.cooperativeOrgIds].filter(Boolean))
+    );
+
+    const shouldQuerySeller = role !== "buyer" && !buyerId;
+    const shouldQueryBuyer = role !== "seller" && !sellerHolderId;
+
+    const affiliatedFarmerIds =
+      shouldQuerySeller && (actorInfo.isCooperative || actorInfo.cooperativeOrgIds.length > 0)
+        ? await getAffiliatedFarmerIds(user.userId)
+        : [];
+
+    const sellerEntityList = Array.from(
+      new Set<string>([
+        user.userId,
+        ...actorInfo.cooperativeOrgIds,
+        ...affiliatedFarmerIds,
+      ].filter(Boolean))
+    );
+
+    const queryPromises: Promise<FirebaseFirestore.QueryDocumentSnapshot[]>[] = [];
+
+    if (buyerId) {
+      queryPromises.push(queryTradesInChunks("buyerId", [buyerId]));
+    } else if (shouldQueryBuyer) {
+      queryPromises.push(queryTradesInChunks("buyerId", buyerEntityList));
+      queryPromises.push(queryTradesInChunks("confirmedByBuyerUid", [user.userId]));
     }
 
-    if (!role && !sellerHolderId && !buyerId) {
-      trades = trades.filter(
-        (t) =>
-          accessibleEntities.has(t.buyerId) ||
-          accessibleEntities.has(t.sellerId) ||
-          accessibleEntities.has(t.sellerHolderId)
-      );
+    if (sellerHolderId) {
+      queryPromises.push(queryTradesInChunks("sellerHolderId", [sellerHolderId]));
+      queryPromises.push(queryTradesInChunks("sellerId", [sellerHolderId]));
+    } else if (shouldQuerySeller) {
+      queryPromises.push(queryTradesInChunks("sellerHolderId", sellerEntityList));
+      queryPromises.push(queryTradesInChunks("sellerId", sellerEntityList));
     }
+
+    const resultSets = await Promise.all(queryPromises);
+    const tradeMap = new Map<string, TradeRecord>();
+    for (const docs of resultSets) {
+      for (const d of docs) {
+        tradeMap.set(d.id, d.data() as TradeRecord);
+      }
+    }
+
+    let trades = Array.from(tradeMap.values());
+
+    if (lotId) trades = trades.filter((t) => t.lotId === lotId);
+    if (certificateId) trades = trades.filter((t) => t.certificateId === certificateId);
+    if (tradeStatus) trades = trades.filter((t) => t.tradeStatus === tradeStatus);
+
+    trades.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
 
     return NextResponse.json({ success: true, trades });
   } catch (error: unknown) {
+    if (isFirestoreQuotaError(error)) {
+      return NextResponse.json(
+        { success: false, error: getFirestoreQuotaMessage() },
+        { status: 429 }
+      );
+    }
     const message = error instanceof Error ? error.message : "Internal Server Error";
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }

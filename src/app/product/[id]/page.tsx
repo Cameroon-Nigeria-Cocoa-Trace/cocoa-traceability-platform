@@ -83,6 +83,7 @@ export default function ProductDetailPage() {
   const [sellerInfo, setSellerInfo] = useState<any | null>(null);
   const [hasSellerAccess, setHasSellerAccess] = useState(false);
   const [sellerAccessChecked, setSellerAccessChecked] = useState(false);
+  const [sellerAccessError, setSellerAccessError] = useState<string | null>(null);
   const [flowHandled, setFlowHandled] = useState(false);
 
   // Seller Access Payment Modal State
@@ -112,40 +113,52 @@ export default function ProductDetailPage() {
 
   const loadReviewsAndPurchases = useCallback(async () => {
     if (!id) return;
-    try {
-      const res = await apiClient.get<{ success: boolean; reviews: MarketplaceReview[]; averageRating: number; totalReviews: number }>(
-        `/api/marketplace/reviews?listingId=${id}`
-      );
-      if (res && res.success) {
-        setReviews(res.reviews || []);
-        setAverageRating(res.averageRating || 0);
-        setTotalReviews(res.totalReviews || 0);
-      }
-    } catch (err) {
-      console.warn("Could not load reviews:", err);
+
+    const [reviewsResult, tradesResult] = await Promise.allSettled([
+      apiClient.get<{
+        success: boolean;
+        reviews: MarketplaceReview[];
+        averageRating: number;
+        totalReviews: number;
+      }>(`/api/marketplace/reviews?listingId=${id}`),
+      user
+        ? apiClient.get<{ success: boolean; trades: TradeRecord[] }>(
+            "/api/marketplace/trades?role=buyer"
+          )
+        : Promise.resolve(null),
+    ]);
+
+    let latestReviews: MarketplaceReview[] = [];
+    if (reviewsResult.status === "fulfilled" && reviewsResult.value?.success) {
+      latestReviews = reviewsResult.value.reviews || [];
+      setReviews(latestReviews);
+      setAverageRating(reviewsResult.value.averageRating || 0);
+      setTotalReviews(reviewsResult.value.totalReviews || 0);
+    } else if (reviewsResult.status === "rejected") {
+      console.warn("Could not load reviews:", reviewsResult.reason);
     }
 
-    if (user) {
-      try {
-        const tradesRes = await apiClient.get<{ success: boolean; trades: TradeRecord[] }>("/api/marketplace/trades?role=buyer");
-        if (tradesRes && tradesRes.success && Array.isArray(tradesRes.trades)) {
-          const myListingTrades = tradesRes.trades.filter(
-            (t) => t.listingId === id && (t.tradeStatus === "completed" || t.tradeStatus === "delivered" || !t.tradeStatus)
-          );
-          setUserPurchases(myListingTrades);
-          if (myListingTrades.length > 0 && !selectedTradeIdForReview) {
-            const reviewedTradeIds = new Set(reviews.map((r) => r.tradeId));
-            const unreviewed = myListingTrades.find((t) => !reviewedTradeIds.has(t.tradeId));
-            if (unreviewed) {
-              setSelectedTradeIdForReview(unreviewed.tradeId);
-            }
-          }
+    if (user && tradesResult.status === "fulfilled" && tradesResult.value?.success) {
+      const tradesList = Array.isArray(tradesResult.value.trades)
+        ? tradesResult.value.trades
+        : [];
+      const myListingTrades = tradesList.filter(
+        (t) =>
+          t.listingId === id &&
+          (t.tradeStatus === "completed" || t.tradeStatus === "delivered" || !t.tradeStatus)
+      );
+      setUserPurchases(myListingTrades);
+      if (myListingTrades.length > 0) {
+        const reviewedIds = new Set(latestReviews.map((r) => r.tradeId));
+        const unreviewed = myListingTrades.find((t) => !reviewedIds.has(t.tradeId));
+        if (unreviewed) {
+          setSelectedTradeIdForReview((prev) => prev || unreviewed.tradeId);
         }
-      } catch (err) {
-        console.warn("Could not load user purchases:", err);
       }
+    } else if (tradesResult.status === "rejected") {
+      console.warn("Could not load user purchases:", tradesResult.reason);
     }
-  }, [id, apiClient, user, reviews, selectedTradeIdForReview]);
+  }, [id, apiClient, user]);
 
   useEffect(() => {
     loadReviewsAndPurchases();
@@ -202,6 +215,7 @@ export default function ProductDetailPage() {
     if (!id) return;
     setLoading(true);
     setError(null);
+    setSellerAccessError(null);
 
     try {
       // 1. Fetch Listing
@@ -216,75 +230,76 @@ export default function ProductDetailPage() {
       const l = res.listing;
       setListing(l);
 
-      // 2. Fetch Backing Cocoa Lot if available
-      if (l.lotId) {
-        try {
-          const lotRes = await apiClient.get<{ success: boolean; lot: CocoaLot }>(
-            `/api/cocoa-lots/${l.lotId}`
-          );
-          if (lotRes && lotRes.lot) {
-            setBackingLot(lotRes.lot);
-          }
-        } catch {
-          // Continue if lot details aren't publicly exposed
-        }
+      // 2-5. Fetch Lot, Certificate, QR Packages, and Seller Info access in parallel
+      const [lotResult, certResult, qrResult, sellerAccessResult] = await Promise.allSettled([
+        l.lotId
+          ? apiClient.get<{ success: boolean; lot: CocoaLot }>(`/api/cocoa-lots/${l.lotId}`)
+          : Promise.resolve(null),
+        l.certificateId
+          ? apiClient.get<{ success: boolean; certificate: TraceCertificate }>(
+              `/api/certificates/${l.certificateId}`
+            )
+          : Promise.resolve(null),
+        l.inventoryMode === "QR_PACKAGES" && l.sourceHoldingId
+          ? apiClient.get<{ success: boolean; qrCodes: QRCode[] }>(
+              `/api/qr-codes?holdingId=${encodeURIComponent(l.sourceHoldingId)}`
+            )
+          : Promise.resolve(null),
+        user
+          ? apiClient.get<{ success: boolean; sellerInfo: any }>(
+              `/api/marketplace/seller-info/${l.listingId}`
+            )
+          : Promise.resolve(null),
+      ]);
+
+      if (lotResult.status === "fulfilled" && lotResult.value?.lot) {
+        setBackingLot(lotResult.value.lot);
       }
 
-      // 3. Fetch Certificate if certified
-      if (l.certificateId) {
-        try {
-          const certRes = await apiClient.get<{ success: boolean; certificate: TraceCertificate }>(
-            `/api/certificates/${l.certificateId}`
-          );
-          if (certRes && certRes.certificate) {
-            setBackingCert(certRes.certificate);
-          }
-        } catch {
-          // Continue
-        }
+      if (certResult.status === "fulfilled" && certResult.value?.certificate) {
+        setBackingCert(certResult.value.certificate);
       }
 
-      // 4. Fetch QR Packages if QR mode
-      if (l.inventoryMode === "QR_PACKAGES" && l.sourceHoldingId) {
-        try {
-          const qrRes = await apiClient.get<{ success: boolean; qrCodes: QRCode[] }>(
-            `/api/qr-codes?holdingId=${encodeURIComponent(l.sourceHoldingId)}`
-          );
-          if (qrRes && qrRes.qrCodes) {
-            const activeOnly = qrRes.qrCodes.filter((q) =>
-              (l.currentQrPackageIds || []).includes(q.qrId)
-            );
-            setBackingQRs(activeOnly);
-          }
-        } catch {
-          // Continue
-        }
+      if (qrResult.status === "fulfilled" && qrResult.value?.qrCodes) {
+        const activeOnly = qrResult.value.qrCodes.filter((q) =>
+          (l.currentQrPackageIds || []).includes(q.qrId)
+        );
+        setBackingQRs(activeOnly);
       }
 
-      // 5. Check Seller Info access if user is logged in
       if (user) {
-        try {
-          const accessRes = await apiClient.get<{ success: boolean; sellerInfo: any }>(
-            `/api/marketplace/seller-info/${l.listingId}`
-          );
-          if (accessRes && accessRes.success && accessRes.sellerInfo) {
-            setSellerInfo(accessRes.sellerInfo);
-            setHasSellerAccess(true);
-          } else {
-            setSellerInfo(null);
-            setHasSellerAccess(false);
-          }
-        } catch {
+        if (
+          sellerAccessResult.status === "fulfilled" &&
+          sellerAccessResult.value?.success &&
+          sellerAccessResult.value.sellerInfo
+        ) {
+          setSellerInfo(sellerAccessResult.value.sellerInfo);
+          setHasSellerAccess(true);
+          setSellerAccessError(null);
+        } else if (sellerAccessResult.status === "rejected") {
+          const reason = sellerAccessResult.reason;
           setSellerInfo(null);
           setHasSellerAccess(false);
-        } finally {
-          setSellerAccessChecked(true);
+          if (reason instanceof CocoaApiError && reason.status === 403) {
+            setSellerAccessError(null);
+          } else {
+            setSellerAccessError(
+              reason instanceof Error
+                ? reason.message
+                : "Temporarily unable to verify your seller contact access. Please retry."
+            );
+          }
+        } else {
+          setSellerInfo(null);
+          setHasSellerAccess(false);
+          setSellerAccessError(null);
         }
       } else {
         setSellerInfo(null);
         setHasSellerAccess(false);
-        setSellerAccessChecked(true);
+        setSellerAccessError(null);
       }
+      setSellerAccessChecked(true);
     } catch (err: unknown) {
       if (err instanceof CocoaApiError) {
         setError(err.message);
@@ -305,7 +320,7 @@ export default function ProductDetailPage() {
   // If navigated via "See Seller Info & Buy Cocoa" (?flow=buy) or post-payment (?flow=po),
   // automatically open the appropriate next step once access status is verified.
   useEffect(() => {
-    if (flowHandled || loading || !sellerAccessChecked || !listing) return;
+    if (flowHandled || loading || !sellerAccessChecked || !listing || sellerAccessError) return;
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
     const flow = params.get("flow");
@@ -333,7 +348,7 @@ export default function ProductDetailPage() {
     } else if (listing.listingStatus === "available" && !hasSellerAccess) {
       setShowSellerPayModal(true);
     }
-  }, [flowHandled, loading, sellerAccessChecked, listing, user, hasSellerAccess, sellerInfo]);
+  }, [flowHandled, loading, sellerAccessChecked, listing, user, hasSellerAccess, sellerInfo, sellerAccessError]);
 
   // Request starting (or restarting) a negotiation with a previously unlocked seller while listing is available
   const handleStartNegotiation = async () => {
@@ -382,6 +397,14 @@ export default function ProductDetailPage() {
   // Handle Flutterwave Seller Information Access Payment Initiation
   const handleInitiateSellerPayment = async () => {
     if (!listing) return;
+    if (sellerAccessError) {
+      setSellerPayError("Seller access status could not be verified yet. Close this dialog and click Retry Verification first.");
+      return;
+    }
+    if (hasSellerAccess) {
+      setShowSellerPayModal(false);
+      return;
+    }
     if (listing.listingStatus === "under_negotiation" || isUnderNegotiation) {
       setSellerPayError("This listing is currently under negotiation. Contact access fee payment is disabled.");
       return;
@@ -652,6 +675,28 @@ export default function ProductDetailPage() {
                   );
                 }
                 if (!isSold) {
+                  if (sellerAccessError) {
+                    return (
+                      <div className="space-y-2.5">
+                        <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                          <div className="flex items-center gap-1.5 font-bold">
+                            <AlertCircle size={14} className="shrink-0 text-amber-700" />
+                            Could Not Verify Seller Access
+                          </div>
+                          <p className="mt-1 text-[11px] leading-relaxed text-amber-800">
+                            {sellerAccessError}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => loadListingDetails()}
+                          className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-[#0b3528] bg-white py-2.5 px-4 text-xs font-bold text-[#0b3528] hover:bg-[#edf7e8] cursor-pointer transition"
+                        >
+                          <RefreshCw size={14} /> Retry Verification
+                        </button>
+                      </div>
+                    );
+                  }
                   if (hasSellerAccess) {
                     return (
                       <div className="space-y-2.5">
@@ -1125,6 +1170,27 @@ export default function ProductDetailPage() {
                       <div className="flex items-center gap-2 font-mono text-[11px] text-gray-500 bg-[#f7f8f3] p-2.5 rounded-xl">
                         <Lock size={14} /> Protected Entity: {listing.sellerHolderType.toUpperCase()}
                       </div>
+                    </div>
+                  );
+                }
+                if (sellerAccessError) {
+                  return (
+                    <div className="mt-4 space-y-3 text-xs text-amber-900">
+                      <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-1.5">
+                        <div className="flex items-center gap-2 font-bold text-sm text-amber-800">
+                          <AlertCircle size={15} /> Unable to Load Seller Access Status
+                        </div>
+                        <p className="text-[11px] text-amber-800 leading-relaxed">
+                          {sellerAccessError}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => loadListingDetails()}
+                        className="w-full inline-flex items-center justify-center gap-1.5 rounded-full border border-[#dfe7d8] bg-white py-2 px-4 text-xs font-bold text-[#10251d] hover:bg-[#f0f4ec] cursor-pointer"
+                      >
+                        <RefreshCw size={13} /> Retry Verification
+                      </button>
                     </div>
                   );
                 }
