@@ -176,6 +176,23 @@ export default function MarketplacePage() {
     }
   }, [showCreateModal, user, loadCreatorInventory]);
 
+  // Lock background page scroll & close Create Listing modal on Escape
+  useEffect(() => {
+    if (!showCreateModal) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowCreateModal(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [showCreateModal]);
+
   // Load QR packages when a holding is selected in QR_PACKAGES mode
   useEffect(() => {
     if (formHoldingId && formInventoryMode === "QR_PACKAGES" && user) {
@@ -992,49 +1009,67 @@ export default function MarketplacePage() {
 
         {/* Modal: Create Listing */}
         {showCreateModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm overflow-y-auto">
-            <div className="relative my-8 w-full max-w-2xl rounded-[32px] border border-[#dfe7d8] bg-white p-6 shadow-2xl">
-              <button
-                type="button"
-                onClick={() => setShowCreateModal(false)}
-                className="absolute right-5 top-5 rounded-full p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-700"
-              >
-                <X size={18} />
-              </button>
-
-              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#2d6130]">
-                <Store size={14} /> New Marketplace Offering
-              </div>
-              <h2 className="mt-1 text-2xl font-bold text-[#10251d]">Create Cocoa Listing</h2>
-              <p className="mt-1 text-xs text-[#57655d]">
-                Publish certified or uncertified cocoa to the national marketplace with guaranteed 1-to-1 inventory provenance.
-              </p>
-
-              {createError && (
-                <div className="mt-4 rounded-2xl bg-red-50 p-3 text-xs text-red-700 flex items-start gap-2 border border-red-200">
-                  <AlertCircle size={15} className="shrink-0 mt-0.5" />
-                  <span>{createError}</span>
-                </div>
-              )}
-
-              {createSuccess && (
-                <div className="mt-4 rounded-2xl bg-green-50 p-3 text-xs text-green-700 flex items-start gap-2 border border-green-200">
-                  <CheckCircle2 size={15} className="shrink-0 mt-0.5" />
-                  <span>{createSuccess}</span>
-                </div>
-              )}
-
-              <form onSubmit={handleCreateListing} className="mt-5 space-y-4 text-xs">
-                {/* Certification Type Selector */}
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-cocoa-listing-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                setShowCreateModal(false);
+              }
+            }}
+            className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-3 sm:p-6 backdrop-blur-sm"
+          >
+            <div className="relative flex w-full max-w-2xl max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-3rem)] flex-col overflow-hidden rounded-3xl border border-[#dfe7d8] bg-white shadow-2xl">
+              {/* Fixed Dialog Header */}
+              <div className="shrink-0 flex items-start justify-between gap-4 border-b border-[#edf1ea] bg-white px-6 py-4">
                 <div>
-                  <label className="block font-semibold text-[#10251d] mb-1">Certification Type</label>
-                  <div className="grid grid-cols-2 gap-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormCertificationType("certified");
-                        setFormHoldingId("");
-                      }}
+                  <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#2d6130]">
+                    <Store size={14} /> New Marketplace Offering
+                  </div>
+                  <h2 id="create-cocoa-listing-title" className="mt-1 text-xl sm:text-2xl font-bold text-[#10251d]">
+                    Create Cocoa Listing
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#57655d]">
+                    Publish certified or uncertified cocoa to the national marketplace with guaranteed 1-to-1 inventory provenance.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(false)}
+                  aria-label="Close create listing dialog"
+                  className="shrink-0 rounded-full p-2 text-gray-500 transition hover:bg-gray-100 hover:text-gray-800 cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <form onSubmit={handleCreateListing} className="flex min-h-0 flex-1 flex-col">
+                <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4 text-xs">
+                  {createError && (
+                    <div className="rounded-2xl bg-red-50 p-3 text-xs text-red-700 flex items-start gap-2 border border-red-200">
+                      <AlertCircle size={15} className="shrink-0 mt-0.5" />
+                      <span>{createError}</span>
+                    </div>
+                  )}
+
+                  {createSuccess && (
+                    <div className="rounded-2xl bg-green-50 p-3 text-xs text-green-700 flex items-start gap-2 border border-green-200">
+                      <CheckCircle2 size={15} className="shrink-0 mt-0.5" />
+                      <span>{createSuccess}</span>
+                    </div>
+                  )}
+
+                  {/* Certification Type Selector */}
+                  <div>
+                    <label className="block font-semibold text-[#10251d] mb-1.5">Certification Type</label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFormCertificationType("certified");
+                          setFormHoldingId("");
+                        }}
                       className={`rounded-2xl border p-3 text-left transition ${
                         formCertificationType === "certified"
                           ? "border-[#2d6130] bg-[#edf7e8]"
@@ -1391,7 +1426,7 @@ export default function MarketplacePage() {
                 )}
 
                 {/* Quantity & Pricing */}
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="block font-semibold text-[#10251d]">
@@ -1462,16 +1497,18 @@ export default function MarketplacePage() {
                 {/* Total Preview */}
                 <div className="rounded-2xl bg-[#edf7e8] p-3 text-xs flex items-center justify-between font-bold text-[#10251d]">
                   <span>Total Listing Value:</span>
-                  <span>
+                  <span className="tabular-nums">
                     {((Number(formQuantityKg) || 0) * (Number(formPricePerKg) || 0)).toLocaleString()} {formCurrency}
                   </span>
                 </div>
+                </div>
 
-                <div className="mt-5 flex items-center justify-end gap-3 pt-3 border-t border-[#edf1ea]">
+                {/* Sticky Dialog Footer */}
+                <div className="shrink-0 flex items-center justify-end gap-3 border-t border-[#edf1ea] bg-[#fafcf9] px-6 py-4 text-xs">
                   <button
                     type="button"
                     onClick={() => setShowCreateModal(false)}
-                    className="rounded-full px-5 py-2 font-bold text-gray-500 hover:bg-gray-100"
+                    className="rounded-full px-5 py-2 font-bold text-gray-600 hover:bg-gray-100 cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -1490,7 +1527,7 @@ export default function MarketplacePage() {
 
         {/* Marketplace Info & Guide Modal */}
         {showInfoModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
             <div className="relative w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-[28px] bg-white p-6 shadow-2xl sm:p-8">
               <div className="flex items-center justify-between pb-4 border-b border-[#edf1ea]">
                 <div className="flex items-center gap-3">
@@ -1578,7 +1615,7 @@ export default function MarketplacePage() {
 
         {/* Modal: Delete Seller Offering Confirmation */}
         {deletingListing && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
             <div className="relative w-full max-w-md rounded-[28px] border border-[#dfe7d8] bg-white p-6 shadow-2xl">
               <button
                 type="button"

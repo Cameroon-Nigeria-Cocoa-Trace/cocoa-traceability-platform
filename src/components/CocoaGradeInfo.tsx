@@ -42,8 +42,13 @@ export function CocoaGradeModal({
     COCOA_GRADE_STANDARDS[0];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm overflow-y-auto">
-      <div className="relative my-8 w-full max-w-3xl rounded-[32px] border border-[#dfe7d8] bg-white p-6 sm:p-8 shadow-2xl">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-3 sm:p-6 backdrop-blur-sm"
+    >
+      <div className="relative w-full max-w-3xl max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-3rem)] overflow-y-auto rounded-3xl border border-[#dfe7d8] bg-white p-6 sm:p-8 shadow-2xl">
         {/* Close Button */}
         <button
           type="button"
