@@ -52,7 +52,9 @@ export async function POST(req: NextRequest) {
       ? 403
       : message.includes("Destination Entity Error")
       ? 422
-      : message.includes("Unsupported Transfer Route") || message.includes("Validation Error")
+      : message.includes("Unsupported Transfer Route") ||
+        message.includes("Negotiation Required Error") ||
+        message.includes("Validation Error")
       ? 400
       : message.includes("Quantity Error") || message.includes("Transfer Error")
       ? 409
@@ -92,7 +94,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    if (holderId) {
+    if (holderId && (!user || holderId.trim() !== user.userId)) {
       const cleanId = holderId.trim();
       const [srcSnap, destSnap] = await Promise.all([
         firebaseAdminDb.collection("certificateTransfers").where("sourceHolderId", "==", cleanId).get(),

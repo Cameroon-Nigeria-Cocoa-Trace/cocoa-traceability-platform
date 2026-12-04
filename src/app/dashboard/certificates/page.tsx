@@ -161,6 +161,15 @@ export default function OriginCertificatesPage() {
   }, [lots, certificates, applications]);
 
   const selectedFormLot = uncertifiedLots.find((l) => l.lotId === formLotId);
+  const selectedFormFarm = useMemo(() => {
+    if (!selectedFormLot) return undefined;
+    return farms.find(
+      (f) => f.id === selectedFormLot.farmId || (f as unknown as { farmId?: string }).farmId === selectedFormLot.farmId
+    );
+  }, [selectedFormLot, farms]);
+  const selectedFormFarmerId =
+    (selectedFormLot as unknown as { farmerId?: string } | undefined)?.farmerId ||
+    selectedFormFarm?.farmerId;
 
   // Authority quick-issue modal state (if applicable)
   const [issuingAppId, setIssuingAppId] = useState<string | null>(null);
@@ -372,10 +381,17 @@ export default function OriginCertificatesPage() {
           ? selectedCoop?.cooperativeOrgName || ownCoopOrgName || undefined
           : undefined;
 
+      const isDelegatedFarmerLot =
+        isCooperativeAccount &&
+        Boolean(selectedFormFarmerId) &&
+        selectedFormFarmerId !== user?.uid;
+
       const payload = {
         lotId: formLotId,
         requestedQuantityKg: totalLotKg,
-        applicantType: effectiveApplicantType,
+        ...(isDelegatedFarmerLot && selectedFormFarmerId
+          ? { applicantId: selectedFormFarmerId, applicantType: "farmer" }
+          : { applicantType: effectiveApplicantType }),
         targetCooperativeOrgId: resolvedTargetCoopId,
         targetCooperativeName: resolvedTargetCoopName,
         applicantSignature: resolvedSignature,
@@ -1010,11 +1026,19 @@ export default function OriginCertificatesPage() {
                   <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#edf1ea] text-[11px] text-[#10251d]">
                     <div>
                       <span className="text-[#6f7e73] block text-[10px]">Farmer&apos;s Name:</span>
-                      <strong>{user?.displayName || "Alain Nkweta"}</strong>
+                      <strong>
+                        {(isCooperativeAccount && selectedFormFarm?.farmerName) ||
+                          user?.displayName ||
+                          "Alain Nkweta"}
+                      </strong>
                     </div>
                     <div>
                       <span className="text-[#6f7e73] block text-[10px]">TraceTrade Farmer ID:</span>
-                      <strong className="font-mono">{user?.uid || "CMR-FRM-2026-XXXX"}</strong>
+                      <strong className="font-mono">
+                        {(isCooperativeAccount && selectedFormFarmerId) ||
+                          user?.uid ||
+                          "CMR-FRM-2026-XXXX"}
+                      </strong>
                     </div>
                     <div>
                       <span className="text-[#6f7e73] block text-[10px]">Cocoa Lot Reference:</span>
@@ -1030,7 +1054,9 @@ export default function OriginCertificatesPage() {
                   {isCooperativeAccount && (
                     <div className="rounded-xl bg-amber-50 border border-amber-200 p-2 text-[11px] text-amber-900 font-semibold flex items-center gap-1.5">
                       <Building2 size={14} className="shrink-0 text-amber-700" />
-                      <span>Submitted by Cooperative Account on behalf of Farmer. Applicant type locked to Cooperative.</span>
+                      <span>
+                        Submitted by Cooperative Account on behalf of Farmer. Certificate issues to Farmer and transfers automatically to your Cooperative (zero-fee route).
+                      </span>
                     </div>
                   )}
 

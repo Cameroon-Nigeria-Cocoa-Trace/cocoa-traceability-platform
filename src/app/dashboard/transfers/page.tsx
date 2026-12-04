@@ -41,39 +41,55 @@ const ROUTE_FEE_POLICIES: Record<
     policy: TransferFeePolicy;
     treatmentText: string;
     description: string;
+    directAllowed: boolean;
   }
 > = {
   "Farmer -> Cooperative": {
     policy: "EXEMPT",
     treatmentText: "Zero-Fee (Free)",
-    description: "Confirmed policy: Direct cooperative aggregations are free of platform transfer fees.",
+    description: "Confirmed policy: Direct cooperative aggregations are free and allowed directly from the dashboard.",
+    directAllowed: true,
   },
   "Agent -> Warehouse": {
     policy: "EXEMPT",
     treatmentText: "Zero-Fee (Free)",
-    description: "Confirmed policy: Delivery into licensed export warehouse is free of transfer fees.",
+    description: "Confirmed policy: Delivery into licensed export warehouse is free and allowed directly from the dashboard.",
+    directAllowed: true,
   },
   "Farmer -> Agent": {
     policy: "APPLIED",
     treatmentText: "Charged Fee",
-    description: "Confirmed policy: Commercial transfer to an intermediary agent incurs a configurable transfer fee.",
+    description: "Must be triggered via Marketplace negotiations (incurs configurable commercial transfer fee).",
+    directAllowed: false,
   },
   "Cooperative -> Agent": {
     policy: "APPLIED",
     treatmentText: "Charged Fee",
-    description: "Confirmed policy: Commercial offloading to trading agents incurs a transfer fee.",
+    description: "Must be triggered via Marketplace negotiations (commercial offloading to trading agents).",
+    directAllowed: false,
   },
   "Farmer -> Warehouse": {
     policy: "PENDING_BUSINESS_CONFIRMATION",
     treatmentText: "Pending Business Confirmation",
-    description: "Unconfirmed business policy: Neither exempt nor actively charged until cross-border rules finalize.",
+    description: "Must be triggered via Marketplace negotiations (direct terminal delivery fee treatment pending confirmation).",
+    directAllowed: false,
   },
   "Cooperative -> Warehouse": {
     policy: "PENDING_BUSINESS_CONFIRMATION",
     treatmentText: "Pending Business Confirmation",
-    description: "Unconfirmed business policy: Direct cooperative terminal delivery fee treatment is pending confirmation.",
+    description: "Must be triggered via Marketplace negotiations (cooperative terminal delivery fee pending confirmation).",
+    directAllowed: false,
   },
 };
+
+function getDirectDestinationTypeForSource(
+  sourceHolderType?: string
+): CertificateHolderType | null {
+  const normalized = (sourceHolderType || "").trim().toLowerCase();
+  if (normalized === "farmer") return "cooperative";
+  if (normalized === "agent") return "warehouse";
+  return null;
+}
 
 function TransfersContent() {
   const { user, farms, userProfile, userRole, isCooperative } = useFirebase();
@@ -188,10 +204,30 @@ function TransfersContent() {
     }
   }, [preselectedSourceHoldingId]);
 
+  // Holdings eligible for direct dashboard transfer (only Farmer -> Cooperative and Agent -> Warehouse)
+  const directEligibleHoldings = useMemo(() => {
+    return holdings.filter(
+      (h) =>
+        h.availableQuantityKg > 0 &&
+        getDirectDestinationTypeForSource(h.holderType) !== null
+    );
+  }, [holdings]);
+
   // Selected source holding object
   const selectedSourceHolding = useMemo(() => {
     return holdings.find((h) => h.holdingId === sourceHoldingId) || null;
   }, [holdings, sourceHoldingId]);
+
+  const requiredDirectDestinationType = useMemo(() => {
+    return getDirectDestinationTypeForSource(selectedSourceHolding?.holderType);
+  }, [selectedSourceHolding]);
+
+  // Keep destinationHolderType synchronized with the only permitted direct target role
+  useEffect(() => {
+    if (requiredDirectDestinationType) {
+      setDestinationHolderType(requiredDirectDestinationType);
+    }
+  }, [requiredDirectDestinationType]);
 
   // Determine prospective route & fee policy
   const prospectiveRoute = useMemo(() => {
@@ -204,8 +240,15 @@ function TransfersContent() {
   // Initiate Transfer Submit Handler
   const handleInitiateTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sourceHoldingId) {
-      setFormError("Please select a source holding.");
+    if (!sourceHoldingId || !selectedSourceHolding) {
+      setFormError("Please select an eligible source holding.");
+      return;
+    }
+    const allowedDest = getDirectDestinationTypeForSource(selectedSourceHolding.holderType);
+    if (!allowedDest || destinationHolderType !== allowedDest) {
+      setFormError(
+        'Direct dashboard transfers are only allowed for "Farmer -> Cooperative" and "Agent -> Warehouse". All other transfers must be triggered through Marketplace negotiations.'
+      );
       return;
     }
     if (!destinationHolderId.trim()) {
@@ -217,7 +260,7 @@ function TransfersContent() {
       setFormError("Please enter a valid transfer quantity greater than 0.");
       return;
     }
-    if (selectedSourceHolding && transferAmount > selectedSourceHolding.availableQuantityKg) {
+    if (transferAmount > selectedSourceHolding.availableQuantityKg) {
       setFormError(
         `Transfer quantity (${transferAmount} kg) exceeds available holding balance (${selectedSourceHolding.availableQuantityKg} kg).`
       );
@@ -353,9 +396,14 @@ function TransfersContent() {
 
         {/* Confirmed Route Fee Treatment Matrix */}
         <div className="mb-8 rounded-3xl border border-[#dfe7d8] bg-white p-5 sm:p-6 shadow-2xs">
-          <div className="flex items-center gap-2 text-xs font-bold text-[#6f7e73] uppercase mb-4">
-            <ShieldCheck size={16} className="text-[#2d6130]" />
-            <span>Supported Transfer Routes & Fee Treatment Policy</span>
+          <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between mb-4">
+            <div className="flex items-center gap-2 text-xs font-bold text-[#6f7e73] uppercase">
+              <ShieldCheck size={16} className="text-[#2d6130]" />
+              <span>Supported Transfer Routes &amp; Execution Rules</span>
+            </div>
+            <span className="text-[11px] font-semibold text-[#2d6130]">
+              Direct dashboard transfer: Farmer → Cooperative &amp; Agent → Warehouse only
+            </span>
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -365,23 +413,34 @@ function TransfersContent() {
                 className="rounded-2xl border border-[#edf1ea] bg-[#fafcf9] p-3.5 text-xs flex flex-col justify-between"
               >
                 <div>
-                  <div className="flex items-center justify-between font-bold text-[#10251d]">
+                  <div className="flex items-center justify-between gap-2 font-bold text-[#10251d]">
                     <span>{route}</span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[9px] font-black uppercase ${
-                        info.policy === "EXEMPT"
-                          ? "bg-[#edf7e8] text-[#2d6130]"
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[9px] font-black uppercase ${
+                          info.directAllowed
+                            ? "bg-[#0b3528] text-white"
+                            : "bg-slate-200 text-slate-700"
+                        }`}
+                      >
+                        {info.directAllowed ? "DIRECT" : "NEGOTIATION ONLY"}
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[9px] font-black uppercase ${
+                          info.policy === "EXEMPT"
+                            ? "bg-[#edf7e8] text-[#2d6130]"
+                            : info.policy === "APPLIED"
+                            ? "bg-amber-100 text-amber-900"
+                            : "bg-blue-50 text-blue-800"
+                        }`}
+                      >
+                        {info.policy === "EXEMPT"
+                          ? "FREE (0 fee)"
                           : info.policy === "APPLIED"
-                          ? "bg-amber-100 text-amber-900"
-                          : "bg-blue-50 text-blue-800"
-                      }`}
-                    >
-                      {info.policy === "EXEMPT"
-                        ? "FREE (0 fee)"
-                        : info.policy === "APPLIED"
-                        ? "CHARGED"
-                        : "PENDING"}
-                    </span>
+                          ? "CHARGED"
+                          : "PENDING"}
+                      </span>
+                    </div>
                   </div>
                   <p className="mt-1.5 text-[11px] text-[#57655d] leading-normal">
                     {info.description}
@@ -575,33 +634,61 @@ function TransfersContent() {
                 </div>
               )}
 
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-[11px] text-amber-900 leading-relaxed">
+                <strong>Direct Dashboard Rule:</strong> Only <strong>Farmer → Cooperative</strong> and{" "}
+                <strong>Agent → Warehouse</strong> transfers can be executed directly here. All other routes (such as Farmer → Agent, Farmer → Warehouse, Cooperative → Agent, and Cooperative → Warehouse) must be triggered via{" "}
+                <Link href="/marketplace" className="underline font-bold">
+                  Marketplace Negotiations
+                </Link>.
+              </div>
+
               {/* Source Holding */}
               <div>
                 <label className="block text-xs font-bold text-[#6f7e73] uppercase mb-1">
-                  Source Custody Unit <span className="text-red-500">*</span>
+                  Source Custody Unit (Farmer or Agent) <span className="text-red-500">*</span>
                 </label>
                 <select
                   value={sourceHoldingId}
                   onChange={(e) => {
-                    setSourceHoldingId(e.target.value);
-                    const selected = holdings.find((h) => h.holdingId === e.target.value);
-                    if (selected && !quantityKg) {
-                      setQuantityKg(String(selected.availableQuantityKg));
+                    const nextId = e.target.value;
+                    setSourceHoldingId(nextId);
+                    const selected = directEligibleHoldings.find((h) => h.holdingId === nextId);
+                    if (selected) {
+                      if (!quantityKg) {
+                        setQuantityKg(String(selected.availableQuantityKg));
+                      }
+                      const nextDest = getDirectDestinationTypeForSource(selected.holderType);
+                      if (nextDest) setDestinationHolderType(nextDest);
                     }
                   }}
                   required
                   className="w-full rounded-xl border border-[#dfe7d8] bg-[#fafcf9] px-3 py-2 text-xs font-medium text-[#10251d] outline-none focus:border-[#2d6130] cursor-pointer"
                 >
-                  <option value="">-- Select Source Holding Unit --</option>
-                  {holdings
-                    .filter((h) => h.availableQuantityKg > 0)
-                    .map((h) => (
-                      <option key={h.holdingId} value={h.holdingId}>
-                        {h.certificateNumber} — Available: {h.availableQuantityKg} kg (Role: {h.holderType})
-                      </option>
-                    ))}
+                  <option value="">-- Select Eligible Farmer or Agent Holding --</option>
+                  {directEligibleHoldings.map((h) => (
+                    <option key={h.holdingId} value={h.holdingId}>
+                      {h.certificateNumber} — Available: {h.availableQuantityKg} kg (Role: {h.holderType})
+                    </option>
+                  ))}
                 </select>
+                {directEligibleHoldings.length === 0 && (
+                  <p className="mt-1.5 text-[11px] text-amber-800">
+                    No active Farmer or Agent holdings eligible for direct transfer. Cooperative and Warehouse commercial transfers are executed through{" "}
+                    <Link href="/marketplace" className="underline font-bold text-[#2d6130]">
+                      Marketplace Negotiations
+                    </Link>.
+                  </p>
+                )}
               </div>
+
+              {selectedSourceHolding && !requiredDirectDestinationType && (
+                <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+                  Selected holding belongs to a <strong>{selectedSourceHolding.holderType}</strong>. Direct dashboard transfers are only permitted from <strong>Farmer → Cooperative</strong> or <strong>Agent → Warehouse</strong>; please list and transfer this holding via{" "}
+                  <Link href="/marketplace" className="underline font-bold">
+                    Marketplace Negotiations
+                  </Link>.
+                </div>
+              )}
 
               {/* Destination Role */}
               <div>
@@ -609,13 +696,21 @@ function TransfersContent() {
                   Destination Entity Role <span className="text-red-500">*</span>
                 </label>
                 <select
-                  value={destinationHolderType}
+                  value={requiredDirectDestinationType || destinationHolderType}
                   onChange={(e) => setDestinationHolderType(e.target.value as CertificateHolderType)}
-                  className="w-full rounded-xl border border-[#dfe7d8] bg-[#fafcf9] px-3 py-2 text-xs font-medium text-[#10251d] outline-none focus:border-[#2d6130] cursor-pointer"
+                  disabled={Boolean(requiredDirectDestinationType)}
+                  className="w-full rounded-xl border border-[#dfe7d8] bg-[#fafcf9] px-3 py-2 text-xs font-medium text-[#10251d] outline-none focus:border-[#2d6130] cursor-pointer disabled:opacity-80"
                 >
-                  <option value="cooperative">Cooperative Organization</option>
-                  <option value="agent">Licensed Buying Agent</option>
-                  <option value="warehouse">Terminal Export Warehouse</option>
+                  {requiredDirectDestinationType === "cooperative" ? (
+                    <option value="cooperative">Cooperative Organization (Farmer → Cooperative)</option>
+                  ) : requiredDirectDestinationType === "warehouse" ? (
+                    <option value="warehouse">Terminal Export Warehouse (Agent → Warehouse)</option>
+                  ) : (
+                    <>
+                      <option value="cooperative">Cooperative Organization (Farmer → Cooperative)</option>
+                      <option value="warehouse">Terminal Export Warehouse (Agent → Warehouse)</option>
+                    </>
+                  )}
                 </select>
               </div>
 
@@ -689,7 +784,7 @@ function TransfersContent() {
                 </button>
                 <button
                   type="submit"
-                  disabled={initiating}
+                  disabled={initiating || !requiredDirectDestinationType}
                   className="rounded-full bg-[#0b3528] px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#07241b] disabled:opacity-50 cursor-pointer"
                 >
                   {initiating ? "Executing..." : "Execute Transfer"}

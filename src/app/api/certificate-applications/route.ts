@@ -44,7 +44,20 @@ export async function POST(req: NextRequest) {
 
     let resolvedApplicantId = user.userId;
     if (body.applicantId && body.applicantId !== user.userId) {
-      const isAuthorized = await isCooperativeAuthorizedForFarmer(user.userId, body.applicantId);
+      let isAuthorized = await isCooperativeAuthorizedForFarmer(user.userId, body.applicantId);
+      if (!isAuthorized && typeof body.lotId === "string" && body.lotId.trim()) {
+        const lotSnap = await firebaseAdminDb.collection("cocoaLots").doc(body.lotId.trim()).get();
+        const farmId = lotSnap.exists ? lotSnap.data()?.farmId : undefined;
+        if (typeof farmId === "string" && farmId.trim()) {
+          const farmSnap = await firebaseAdminDb.collection("farms").doc(farmId.trim()).get();
+          if (farmSnap.exists) {
+            isAuthorized = await isCooperativeAuthorizedForFarm(user.userId, {
+              ...farmSnap.data(),
+              farmId: farmSnap.id,
+            });
+          }
+        }
+      }
       if (isAuthorized) {
         resolvedApplicantId = body.applicantId;
       }
@@ -61,7 +74,10 @@ export async function POST(req: NextRequest) {
     const application = await createCertificateApplication({
       ...body,
       applicantId: resolvedApplicantId,
-      ...(coopInfo.primaryOrgId ? { targetCooperativeOrgId: coopInfo.primaryOrgId } : {}),
+      appliedBy: user.userId,
+      ...(coopInfo.primaryOrgId && !body.targetCooperativeOrgId
+        ? { targetCooperativeOrgId: coopInfo.primaryOrgId }
+        : {}),
       ...(validatedSignature ? { applicantSignature: validatedSignature } : {}),
     });
 
@@ -127,10 +143,10 @@ export async function GET(req: NextRequest) {
 
     const canReadInternal = await isAuthorizedForCertificateOperation(user.userId, "read_internal");
 
-    if (applicantId) {
+    if (applicantId && applicantId !== user.userId) {
       // Non-authorities can view their own applications or cooperative affiliated applications
       const isAffiliatedCoop = await isCooperativeAuthorizedForFarmer(user.userId, applicantId);
-      if (applicantId !== user.userId && !canReadInternal && !isAffiliatedCoop) {
+      if (!canReadInternal && !isAffiliatedCoop) {
         return NextResponse.json(
           { success: false, error: "Authorization Error: Cannot access another user's certificate applications." },
           { status: 403 }
@@ -197,11 +213,14 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // Also check applications targeted at this cooperative
-    if (coopInfo.primaryOrgId) {
+    // Also check applications targeted at any of this cooperative's org IDs
+    const orgIds = Array.from(new Set(coopInfo.cooperativeOrgIds.filter(Boolean)));
+    for (let i = 0; i < orgIds.length; i += 10) {
+      const orgChunk = orgIds.slice(i, i + 10);
+      if (orgChunk.length === 0) continue;
       const targetSnap = await firebaseAdminDb
         .collection("certificateApplications")
-        .where("targetCooperativeOrgId", "==", coopInfo.primaryOrgId)
+        .where("targetCooperativeOrgId", "in", orgChunk)
         .get();
       targetSnap.forEach((doc) => {
         appMap.set(doc.id, doc.data() as CertificateApplication);

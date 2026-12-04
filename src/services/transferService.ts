@@ -66,6 +66,14 @@ export const SUPPORTED_ROUTES: readonly SupportedTransferRoute[] = [
 ] as const;
 
 /**
+ * Only these 2 routes may be executed directly from the dashboard without going through Marketplace negotiations.
+ */
+export const DIRECT_TRANSFER_ROUTES: readonly SupportedTransferRoute[] = [
+  "Farmer -> Cooperative",
+  "Agent -> Warehouse",
+] as const;
+
+/**
  * Default configurable fee rate per kg for charged routes (in XAF / USD base currency).
  * Kept configurable to avoid hardcoded unfinalized business rates.
  */
@@ -375,8 +383,13 @@ export async function initiateCertificateTransfer(
       input.destinationHolderType
     );
 
-    // 4. Validate Transfer Route
+    // 4. Validate Transfer Route & Direct Dashboard Eligibility
     const route = validateTransferRoute(sourceHolding.holderType, input.destinationHolderType);
+    if (!DIRECT_TRANSFER_ROUTES.includes(route)) {
+      throw new Error(
+        `Negotiation Required Error: Direct dashboard certificate transfers are only allowed for "Farmer -> Cooperative" and "Agent -> Warehouse". Transfers along "${route}" must be triggered through Marketplace negotiations.`
+      );
+    }
 
     // 5. Quantity Integrity Checks
     if (input.quantityKg > sourceHolding.availableQuantityKg) {
@@ -587,7 +600,9 @@ export function executeCertificateTransferInTransaction(
     sourceRemainingQuantityKg: newSourceAvailable,
     feeApplied,
     transferStatus: "completed",
-    transferredQrPackageIds: transferredQrPackageIds && transferredQrPackageIds.length > 0 ? transferredQrPackageIds : undefined,
+    ...(transferredQrPackageIds && transferredQrPackageIds.length > 0
+      ? { transferredQrPackageIds }
+      : {}),
     initiatedBy: actorUid,
     completedBy: actorUid,
     initiatedAt: now,

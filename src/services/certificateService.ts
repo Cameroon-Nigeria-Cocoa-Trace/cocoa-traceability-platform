@@ -86,6 +86,7 @@ export interface CreateCertificateApplicationInput {
   lotId: string;
   applicantId?: string; // Authenticated Firebase UID
   applicantType?: CertificateHolderType; // Defaults to "farmer"
+  appliedBy?: string; // Firebase UID of submitter (e.g. cooperative acting on behalf of farmer)
   requestedQuantityKg: number;
   targetCooperativeOrgId?: string;
   targetCooperativeName?: string;
@@ -264,20 +265,43 @@ export async function createCertificateApplication(
   const applicationId = input.applicationId?.trim() || doc(collection(db, COLLECTIONS.CERTIFICATE_APPLICATIONS)).id;
   const applicationNumber = generateApplicationNumber();
 
+  const rawApplicantType: CertificateHolderType = input.applicantType || "farmer";
+  const targetCoopOrgId = input.targetCooperativeOrgId?.trim() || undefined;
+  const farmFarmerId = typeof farm.farmerId === "string" ? farm.farmerId.trim() : "";
+
+  // When a cooperative applies on behalf of a member farmer's farm, record the origin farmer
+  // as applicantId ("farmer") and preserve the cooperative in appliedBy + targetCooperativeOrgId
+  // so issuance records the valid Farmer -> Cooperative transfer chain.
+  const isCoopOnBehalfOfDistinctFarmer =
+    rawApplicantType === "cooperative" &&
+    Boolean(targetCoopOrgId) &&
+    Boolean(farmFarmerId) &&
+    farmFarmerId !== applicantUid &&
+    farmFarmerId !== targetCoopOrgId;
+
+  const effectiveApplicantId = isCoopOnBehalfOfDistinctFarmer ? farmFarmerId : applicantUid;
+  const effectiveApplicantType: CertificateHolderType = isCoopOnBehalfOfDistinctFarmer
+    ? "farmer"
+    : rawApplicantType;
+  const effectiveAppliedBy =
+    input.appliedBy?.trim() ||
+    (effectiveApplicantId !== applicantUid ? applicantUid : undefined);
+
   const application: CertificateApplication = {
     applicationId,
     applicationNumber,
     lotId: lot.lotId,
     farmId: farm.id,
-    applicantId: applicantUid,
-    applicantType: input.applicantType || "farmer",
+    applicantId: effectiveApplicantId,
+    applicantType: effectiveApplicantType,
+    ...(effectiveAppliedBy ? { appliedBy: effectiveAppliedBy } : {}),
     requestedQuantityKg,
     originCountry: "Cameroon",
     productionPeriod: lot.productionPeriod || production.productionPeriod,
     status: "submitted",
     createdAt: now,
     updatedAt: now,
-    ...(input.targetCooperativeOrgId ? { targetCooperativeOrgId: input.targetCooperativeOrgId } : {}),
+    ...(targetCoopOrgId ? { targetCooperativeOrgId: targetCoopOrgId } : {}),
     ...(input.targetCooperativeName ? { targetCooperativeName: input.targetCooperativeName } : {}),
     ...(input.applicantSignature ? { applicantSignature: input.applicantSignature } : {}),
   };
@@ -535,13 +559,23 @@ export async function issueTraceCertificate(
       return existingCerts.docs[0].data() as TraceCertificate;
     }
 
-    // 4. Fetch Cocoa Lot to check quantity and current certified capacity atomically
+    // 4. Fetch Cocoa Lot and backing Farm (all transaction reads must occur before writes)
     const lotRef = doc(db, COLLECTIONS.COCOA_LOTS, application.lotId);
     const lotSnap = await tx.get(lotRef);
     if (!lotSnap.exists()) {
       throw new Error(`Issuance Error: Backing Cocoa Lot "${application.lotId}" does not exist.`);
     }
     const lot = lotSnap.data() as CocoaLot;
+
+    let farm: FarmRecord | null = null;
+    const farmLookupId = application.farmId || lot.farmId;
+    if (farmLookupId) {
+      const farmRef = doc(db, COLLECTIONS.FARMS, farmLookupId);
+      const farmSnap = await tx.get(farmRef);
+      if (farmSnap.exists()) {
+        farm = { id: farmSnap.id, ...farmSnap.data() } as FarmRecord;
+      }
+    }
 
     // 5. Validate Certified Quantity
     const certifiedQuantityKg = input.certifiedQuantityKg ?? application.requestedQuantityKg;
@@ -615,7 +649,45 @@ export async function issueTraceCertificate(
       );
     }
 
-    // 7. Generate Certificate
+    // 7. Resolve initial holder vs optional Farmer -> Cooperative transfer
+    const lotFarmerId =
+      typeof (lot as CocoaLot & { farmerId?: string }).farmerId === "string"
+        ? (lot as CocoaLot & { farmerId?: string }).farmerId!.trim()
+        : "";
+    const farmFarmerId = typeof farm?.farmerId === "string" ? farm.farmerId.trim() : "";
+    const upstreamFarmerId = farmFarmerId || lotFarmerId;
+
+    const rawApplicantType: CertificateHolderType = application.applicantType || "farmer";
+    const targetCoopId = application.targetCooperativeOrgId?.trim() || "";
+
+    let initialHolderId = application.applicantId;
+    let initialHolderType: CertificateHolderType = rawApplicantType;
+    let shouldAutoTransferToCoop = false;
+
+    if (targetCoopId) {
+      if (rawApplicantType === "farmer") {
+        shouldAutoTransferToCoop = application.applicantId !== targetCoopId;
+      } else if (rawApplicantType === "cooperative") {
+        if (
+          upstreamFarmerId &&
+          upstreamFarmerId !== application.applicantId &&
+          upstreamFarmerId !== targetCoopId
+        ) {
+          // Existing cooperative-submitted application on behalf of a member farmer:
+          // anchor initial holding on the origin farmer, then execute valid "Farmer -> Cooperative" transfer.
+          initialHolderId = upstreamFarmerId;
+          initialHolderType = "farmer";
+          shouldAutoTransferToCoop = true;
+        } else {
+          // Cooperative directly owns the farm/lot: issue directly to cooperative without self-transfer.
+          initialHolderId = targetCoopId || application.applicantId;
+          initialHolderType = "cooperative";
+          shouldAutoTransferToCoop = false;
+        }
+      }
+    }
+
+    // 8. Generate Certificate
     const now = new Date().toISOString();
     const certificateId = input.certificateId?.trim() || doc(collection(db, COLLECTIONS.CERTIFICATES)).id;
     const certificateNumber = generateCertificateNumber();
@@ -626,8 +698,8 @@ export async function issueTraceCertificate(
       applicationId: application.applicationId,
       lotId: application.lotId,
       farmId: application.farmId,
-      holderId: application.applicantId,
-      holderType: application.applicantType || "farmer",
+      holderId: initialHolderId,
+      holderType: initialHolderType,
       originCountry: "Cameroon",
       certifiedQuantityKg,
       productionPeriod: application.productionPeriod || "Main Crop",
@@ -643,7 +715,7 @@ export async function issueTraceCertificate(
     const certRef = doc(db, COLLECTIONS.CERTIFICATES, certificateId);
     tx.set(certRef, certificate);
 
-    // 8. Atomically provision initial CertificateHolding for the certified quantity
+    // 9. Atomically provision initial CertificateHolding for the certified quantity
     const initialHoldingId = `holding_init_${certificateId}`;
     const initialHoldingRef = doc(db, COLLECTIONS.CERTIFICATE_HOLDINGS, initialHoldingId);
     const initialHolding: CertificateHolding = {
@@ -652,8 +724,8 @@ export async function issueTraceCertificate(
       certificateNumber,
       lotId: application.lotId,
       farmId: application.farmId,
-      holderId: application.applicantId,
-      holderType: application.applicantType || "farmer",
+      holderId: initialHolderId,
+      holderType: initialHolderType,
       quantityKg: certifiedQuantityKg,
       availableQuantityKg: certifiedQuantityKg,
       status: "active",
@@ -664,7 +736,7 @@ export async function issueTraceCertificate(
     tx.set(initialHoldingRef, initialHolding);
 
     let finalCertificate = certificate;
-    if (application.targetCooperativeOrgId) {
+    if (shouldAutoTransferToCoop && targetCoopId) {
       const transferId = `trans_auto_${certificateId}`;
       const route = validateTransferRoute(initialHolding.holderType, "cooperative");
       const feeRecord = calculateTransferFee(route, certifiedQuantityKg, "USD", initialHolding.holderId);
@@ -672,7 +744,7 @@ export async function issueTraceCertificate(
         tx,
         transferId,
         sourceHolding: initialHolding,
-        destinationHolderId: application.targetCooperativeOrgId,
+        destinationHolderId: targetCoopId,
         destinationHolderType: "cooperative",
         quantityKg: certifiedQuantityKg,
         actorUid: issuerUid,
@@ -683,7 +755,7 @@ export async function issueTraceCertificate(
 
       finalCertificate = {
         ...certificate,
-        holderId: application.targetCooperativeOrgId,
+        holderId: targetCoopId,
         holderType: "cooperative",
         updatedAt: now,
       };

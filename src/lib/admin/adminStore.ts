@@ -638,11 +638,19 @@ export class AdminStore {
         )
       );
 
+      const eligibleSellerIds = new Set(
+        [
+          applicantId,
+          asString(appData.appliedBy),
+          asString(appData.targetCooperativeOrgId),
+        ].filter(Boolean)
+      );
+
       const candidates = listingsSnap.docs.filter((d) => {
         const l = d.data() || {};
         return (
           l.listingStatus === "available" &&
-          asString(l.sellerHolderId) === applicantId &&
+          eligibleSellerIds.has(asString(l.sellerHolderId)) &&
           asNumber(l.quantityAvailableKg, 0) > 0 &&
           asNumber(l.quantityAvailableKg, 0) === asNumber(l.quantityInitialKg, 0)
         );

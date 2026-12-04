@@ -121,14 +121,52 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      const certsByHolder = await listTraceCertificatesByHolder(holderId);
+      const targetHolderIds = new Set<string>([holderId]);
+      const targetCoopOrgIds: string[] = [];
+
+      if (authenticatedUser && holderId === authenticatedUser.userId) {
+        try {
+          const actorInfo = await getCooperativeActorInfo(authenticatedUser.userId);
+          if (actorInfo.isCooperative || actorInfo.cooperativeOrgIds.length > 0) {
+            actorInfo.cooperativeOrgIds.forEach((id) => {
+              if (id && id.trim()) {
+                targetHolderIds.add(id.trim());
+                targetCoopOrgIds.push(id.trim());
+              }
+            });
+          }
+        } catch {
+          // Non-fatal fallback
+        }
+      }
+
       const certMap = new Map<string, TraceCertificate>();
-      certsByHolder.forEach((c) => certMap.set(c.certificateId, c));
+      const certsPerHolder = await Promise.all(
+        Array.from(targetHolderIds).map((id) => listTraceCertificatesByHolder(id))
+      );
+      certsPerHolder.forEach((list) => {
+        list.forEach((c) => certMap.set(c.certificateId, c));
+      });
 
       if (authenticatedUser) {
         try {
           const apps = await listCertificateApplicationsByApplicant(holderId);
-          const appIds = apps.map((a) => a.applicationId).filter(Boolean);
+          const appIdSet = new Set<string>(apps.map((a) => a.applicationId).filter(Boolean));
+
+          for (let i = 0; i < targetCoopOrgIds.length; i += 10) {
+            const orgChunk = targetCoopOrgIds.slice(i, i + 10);
+            if (orgChunk.length === 0) continue;
+            const targetSnap = await firebaseAdminDb
+              .collection("certificateApplications")
+              .where("targetCooperativeOrgId", "in", orgChunk)
+              .get();
+            targetSnap.forEach((doc) => {
+              const appId = (doc.data()?.applicationId as string | undefined) || doc.id;
+              if (appId) appIdSet.add(appId);
+            });
+          }
+
+          const appIds = Array.from(appIdSet);
           if (appIds.length > 0) {
             const certsByApp = await listTraceCertificatesByApplicationIds(appIds);
             certsByApp.forEach((c) => certMap.set(c.certificateId, c));

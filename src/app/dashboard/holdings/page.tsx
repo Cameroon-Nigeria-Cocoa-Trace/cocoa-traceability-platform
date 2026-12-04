@@ -474,13 +474,15 @@ export default function CertificateHoldingsPage() {
                           <span>List on Marketplace</span>
                           <ArrowUpRight size={13} />
                         </Link>
-                        <Link
-                          href={`/dashboard/transfers?sourceHoldingId=${holding.holdingId}`}
-                          className="inline-flex items-center gap-1 text-xs font-bold text-[#2d6130] hover:text-[#1a382d]"
-                        >
-                          <span>Transfer</span>
-                          <ArrowLeftRight size={13} />
-                        </Link>
+                        {(holding.holderType === "farmer" || holding.holderType === "agent") && (
+                          <Link
+                            href={`/dashboard/transfers?sourceHoldingId=${holding.holdingId}`}
+                            className="inline-flex items-center gap-1 text-xs font-bold text-[#2d6130] hover:text-[#1a382d]"
+                          >
+                            <span>Transfer</span>
+                            <ArrowLeftRight size={13} />
+                          </Link>
+                        )}
                       </div>
                     )
                   ) : (
