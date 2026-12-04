@@ -541,6 +541,7 @@ export async function issueTraceCertificate(
       throw new Error(`Issuance Error: Application with ID "${input.applicationId}" does not exist.`);
     }
     const application = appSnap.data() as CertificateApplication;
+    const appId = (application.applicationId && application.applicationId.trim()) || appSnap.id;
 
     // 2. Validate Application Status
     if (application.status !== "approved") {
@@ -552,11 +553,16 @@ export async function issueTraceCertificate(
     // 3. Check if Certificate has already been issued for this applicationId (idempotency check)
     const certsQuery = query(
       collection(db, COLLECTIONS.CERTIFICATES),
-      where("applicationId", "==", application.applicationId)
+      where("applicationId", "==", appId)
     );
     const existingCerts = await getDocs(certsQuery);
     if (!existingCerts.empty) {
-      return existingCerts.docs[0].data() as TraceCertificate;
+      const existingData = existingCerts.docs[0].data() as TraceCertificate;
+      return {
+        ...existingData,
+        certificateId: existingData.certificateId || existingCerts.docs[0].id,
+        applicationId: existingData.applicationId || appId,
+      };
     }
 
     // 4. Fetch Cocoa Lot and backing Farm (all transaction reads must occur before writes)
@@ -695,7 +701,7 @@ export async function issueTraceCertificate(
     const certificate: TraceCertificate = {
       certificateId,
       certificateNumber,
-      applicationId: application.applicationId,
+      applicationId: appId,
       lotId: application.lotId,
       farmId: application.farmId,
       holderId: initialHolderId,

@@ -5,6 +5,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { approveCertificateApplication } from "@/services/certificateService";
+import { issueApprovedApplicationWithFallback } from "@/lib/serverCertificateIssuance";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 
 export async function POST(
@@ -25,10 +26,15 @@ export async function POST(
   try {
     const { applicationId } = await params;
     const application = await approveCertificateApplication(applicationId, user.userId);
+    const certificate = await issueApprovedApplicationWithFallback(
+      application.applicationId || applicationId,
+      user.userId
+    );
 
     return NextResponse.json({
       success: true,
       application,
+      certificate,
     });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : "Internal Server Error";
@@ -36,7 +42,10 @@ export async function POST(
       ? 403
       : message.includes("not exist")
       ? 404
-      : message.includes("State Transition Error")
+      : message.includes("State Transition Error") ||
+        message.includes("Issuance Error") ||
+        message.includes("Quantity Error") ||
+        message.includes("Capacity Exceeded Error")
       ? 409
       : 500;
 

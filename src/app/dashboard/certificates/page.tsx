@@ -77,13 +77,18 @@ export default function OriginCertificatesPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const filteredCertificates = useMemo(() => {
+  const farmerScopedCertificates = useMemo(() => {
     let list = certificates;
     if (isCooperativeUser && selectedFarmerFilter !== "ALL") {
       const farmerFarmIds = new Set(farms.filter(f => f.farmerId === selectedFarmerFilter).map(f => f.id));
       const farmerLotIds = new Set(lots.filter(l => farmerFarmIds.has(l.farmId)).map(l => l.lotId));
       list = list.filter(c => (c.farmId ? farmerFarmIds.has(c.farmId) : false) || farmerLotIds.has(c.lotId));
     }
+    return list;
+  }, [certificates, isCooperativeUser, selectedFarmerFilter, farms, lots]);
+
+  const filteredCertificates = useMemo(() => {
+    let list = farmerScopedCertificates;
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       list = list.filter(
@@ -94,14 +99,18 @@ export default function OriginCertificatesPage() {
       );
     }
     return list;
-  }, [certificates, isCooperativeUser, selectedFarmerFilter, farms, lots, searchQuery]);
+  }, [farmerScopedCertificates, searchQuery]);
 
   const issuedApplicationIds = useMemo(() => {
     return new Set(certificates.map((c) => c.applicationId).filter(Boolean));
   }, [certificates]);
 
   const activeApplications = useMemo(() => {
-    let list = applications.filter((a) => !issuedApplicationIds.has(a.applicationId));
+    let list = applications.filter((a) => {
+      if ((a.status || "").toLowerCase() === "approved") return false;
+      if (a.applicationId && issuedApplicationIds.has(a.applicationId)) return false;
+      return true;
+    });
     if (isCooperativeUser && selectedFarmerFilter !== "ALL") {
       const farmerFarmIds = new Set(farms.filter(f => f.farmerId === selectedFarmerFilter).map(f => f.id));
       list = list.filter(a => farmerFarmIds.has(a.farmId) || a.applicantId === selectedFarmerFilter);
@@ -532,7 +541,7 @@ export default function OriginCertificatesPage() {
               <BadgeCheck size={15} />
               <span>Issued Certificates</span>
               <span className="ml-1 rounded-full bg-black/20 px-2 py-0.5 text-[10px]">
-                {certificates.length}
+                {farmerScopedCertificates.length}
               </span>
             </button>
             <button
@@ -571,6 +580,7 @@ export default function OriginCertificatesPage() {
               onClick={() => {
                 loadCertificates();
                 loadApplications();
+                loadLots();
               }}
               className="p-2.5 rounded-xl border border-[#dfe7d8] bg-white text-[#57655d] hover:text-[#10251d] hover:bg-[#fafcf9] transition cursor-pointer"
               title="Refresh"

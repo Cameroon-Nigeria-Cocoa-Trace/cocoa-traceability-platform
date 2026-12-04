@@ -201,6 +201,12 @@ export async function GET(req: NextRequest) {
     const appMap = new Map<string, CertificateApplication>();
     const applicantList = Array.from(targetApplicants);
 
+    const mergeDoc = (doc: FirebaseFirestore.QueryDocumentSnapshot) => {
+      const data = doc.data() as CertificateApplication;
+      const appId = data.applicationId || doc.id;
+      appMap.set(appId, { ...data, applicationId: appId });
+    };
+
     for (let i = 0; i < applicantList.length; i += 10) {
       const chunk = applicantList.slice(i, i + 10);
       if (chunk.length === 0) continue;
@@ -208,10 +214,15 @@ export async function GET(req: NextRequest) {
         .collection("certificateApplications")
         .where("applicantId", "in", chunk)
         .get();
-      snap.forEach((doc) => {
-        appMap.set(doc.id, doc.data() as CertificateApplication);
-      });
+      snap.forEach(mergeDoc);
     }
+
+    // Also include applications submitted directly by this authenticated user (e.g., cooperative submitting on behalf of farmers)
+    const appliedBySnap = await firebaseAdminDb
+      .collection("certificateApplications")
+      .where("appliedBy", "==", user.userId)
+      .get();
+    appliedBySnap.forEach(mergeDoc);
 
     // Also check applications targeted at any of this cooperative's org IDs
     const orgIds = Array.from(new Set(coopInfo.cooperativeOrgIds.filter(Boolean)));
@@ -222,13 +233,11 @@ export async function GET(req: NextRequest) {
         .collection("certificateApplications")
         .where("targetCooperativeOrgId", "in", orgChunk)
         .get();
-      targetSnap.forEach((doc) => {
-        appMap.set(doc.id, doc.data() as CertificateApplication);
-      });
+      targetSnap.forEach(mergeDoc);
     }
 
     const applications = Array.from(appMap.values()).sort((a, b) =>
-      b.createdAt.localeCompare(a.createdAt)
+      (b.createdAt || "").localeCompare(a.createdAt || "")
     );
 
     return NextResponse.json({ success: true, applications });

@@ -12,11 +12,10 @@ import {
   issueTraceCertificate,
   getTraceCertificateByLot,
   getTraceCertificateByNumber,
-  listTraceCertificatesByHolder,
-  listTraceCertificatesByApplicationIds,
-  listCertificateApplicationsByApplicant,
   toPublicTraceCertificate,
 } from "@/services/certificateService";
+import { issueApprovedApplicationWithFallback } from "@/lib/serverCertificateIssuance";
+import { isAuthorizedForCertificateOperation } from "@/lib/certificateAuthorization";
 import { getAuthenticatedUser, AuthenticatedUser } from "@/lib/authServer";
 import {
   getAffiliatedFarmerIds,
@@ -24,7 +23,140 @@ import {
   isCooperativeAuthorizedForFarmer,
 } from "@/lib/serverCooperativeAuth";
 import { firebaseAdminDb } from "@/lib/firebaseAdmin";
-import { TraceCertificate } from "@/types/traceability";
+import { CertificateApplication, TraceCertificate } from "@/types/traceability";
+
+async function loadAndReconcileCertificatesForScope(params: {
+  targetHolders: Set<string>;
+  targetCoopOrgIds: Set<string>;
+  authenticatedUserId?: string;
+}): Promise<TraceCertificate[]> {
+  const { targetHolders, targetCoopOrgIds, authenticatedUserId } = params;
+  const certMap = new Map<string, TraceCertificate>();
+
+  const addCertDoc = (docSnap: FirebaseFirestore.QueryDocumentSnapshot) => {
+    const data = docSnap.data() as TraceCertificate;
+    const certId = (data.certificateId && data.certificateId.trim()) || docSnap.id;
+    certMap.set(certId, { ...data, certificateId: certId });
+  };
+
+  const holderList = Array.from(targetHolders).filter((id) => Boolean(id && id.trim()));
+  const orgList = Array.from(targetCoopOrgIds).filter((id) => Boolean(id && id.trim()));
+
+  // 1. Query certificates directly held by or originating from target holders / coop orgs
+  for (let i = 0; i < holderList.length; i += 10) {
+    const chunk = holderList.slice(i, i + 10);
+    if (chunk.length === 0) continue;
+    const [snapHolder, snapCurrent, snapFarmer] = await Promise.all([
+      firebaseAdminDb.collection("certificates").where("holderId", "in", chunk).get(),
+      firebaseAdminDb.collection("certificates").where("currentHolderId", "in", chunk).get(),
+      firebaseAdminDb.collection("certificates").where("farmerId", "in", chunk).get(),
+    ]);
+    snapHolder.forEach(addCertDoc);
+    snapCurrent.forEach(addCertDoc);
+    snapFarmer.forEach(addCertDoc);
+  }
+
+  for (let i = 0; i < orgList.length; i += 10) {
+    const chunk = orgList.slice(i, i + 10);
+    if (chunk.length === 0) continue;
+    const snapOrg = await firebaseAdminDb
+      .collection("certificates")
+      .where("cooperativeOrgId", "in", chunk)
+      .get();
+    snapOrg.forEach(addCertDoc);
+  }
+
+  // 2. Query matching certificate applications (applicant, cooperative org target, or submitted by user)
+  const appMap = new Map<string, CertificateApplication>();
+  const addAppDoc = (docSnap: FirebaseFirestore.QueryDocumentSnapshot) => {
+    const data = docSnap.data() as CertificateApplication;
+    const appId = (data.applicationId && data.applicationId.trim()) || docSnap.id;
+    appMap.set(appId, { ...data, applicationId: appId });
+  };
+
+  for (let i = 0; i < holderList.length; i += 10) {
+    const chunk = holderList.slice(i, i + 10);
+    if (chunk.length === 0) continue;
+    const appSnap = await firebaseAdminDb
+      .collection("certificateApplications")
+      .where("applicantId", "in", chunk)
+      .get();
+    appSnap.forEach(addAppDoc);
+  }
+
+  for (let i = 0; i < orgList.length; i += 10) {
+    const chunk = orgList.slice(i, i + 10);
+    if (chunk.length === 0) continue;
+    const targetSnap = await firebaseAdminDb
+      .collection("certificateApplications")
+      .where("targetCooperativeOrgId", "in", chunk)
+      .get();
+    targetSnap.forEach(addAppDoc);
+  }
+
+  if (authenticatedUserId && targetHolders.has(authenticatedUserId)) {
+    const appliedBySnap = await firebaseAdminDb
+      .collection("certificateApplications")
+      .where("appliedBy", "==", authenticatedUserId)
+      .get();
+    appliedBySnap.forEach(addAppDoc);
+  }
+
+  // 3. Load certificates tied to those applications (even if later transferred to an agent/warehouse)
+  const appIds = Array.from(appMap.keys());
+  for (let i = 0; i < appIds.length; i += 10) {
+    const chunk = appIds.slice(i, i + 10);
+    if (chunk.length === 0) continue;
+    const certByAppSnap = await firebaseAdminDb
+      .collection("certificates")
+      .where("applicationId", "in", chunk)
+      .get();
+    certByAppSnap.forEach(addCertDoc);
+  }
+
+  // 4. Reconcile any approved applications that do not yet have an issued certificate document
+  const issuedAppIds = new Set(
+    Array.from(certMap.values())
+      .map((c) => (c.applicationId ? c.applicationId.trim() : ""))
+      .filter(Boolean)
+  );
+
+  const callerIsAdmin = authenticatedUserId
+    ? await isAuthorizedForCertificateOperation(authenticatedUserId, "issue").catch(() => false)
+    : false;
+
+  for (const app of appMap.values()) {
+    const appId = app.applicationId?.trim();
+    if (!appId || issuedAppIds.has(appId)) continue;
+    if ((app.status || "").toLowerCase() !== "approved") continue;
+
+    const candidateIssuer =
+      (app.reviewedBy && app.reviewedBy.trim()) || (callerIsAdmin ? authenticatedUserId : "");
+    if (!candidateIssuer) continue;
+
+    try {
+      const issued = await issueApprovedApplicationWithFallback(appId, candidateIssuer);
+      const issuedCertId = (issued.certificateId && issued.certificateId.trim()) || "";
+      if (issuedCertId) {
+        certMap.set(issuedCertId, {
+          ...issued,
+          certificateId: issuedCertId,
+          applicationId: issued.applicationId || appId,
+        });
+        issuedAppIds.add(appId);
+      }
+    } catch (reconcileError) {
+      console.warn(
+        `[GET /api/certificates] Could not auto-issue approved application "${appId}":`,
+        reconcileError instanceof Error ? reconcileError.message : reconcileError
+      );
+    }
+  }
+
+  return Array.from(certMap.values()).sort((a, b) =>
+    (b.issueDate || b.createdAt || "").localeCompare(a.issueDate || a.createdAt || "")
+  );
+}
 
 export async function POST(req: NextRequest) {
   // 1. Enforce Authentication Requirement
@@ -121,8 +253,8 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      const targetHolderIds = new Set<string>([holderId]);
-      const targetCoopOrgIds: string[] = [];
+      const targetHolders = new Set<string>([holderId]);
+      const targetCoopOrgIds = new Set<string>();
 
       if (authenticatedUser && holderId === authenticatedUser.userId) {
         try {
@@ -130,55 +262,26 @@ export async function GET(req: NextRequest) {
           if (actorInfo.isCooperative || actorInfo.cooperativeOrgIds.length > 0) {
             actorInfo.cooperativeOrgIds.forEach((id) => {
               if (id && id.trim()) {
-                targetHolderIds.add(id.trim());
-                targetCoopOrgIds.push(id.trim());
+                targetHolders.add(id.trim());
+                targetCoopOrgIds.add(id.trim());
               }
             });
-          }
-        } catch {
-          // Non-fatal fallback
-        }
-      }
-
-      const certMap = new Map<string, TraceCertificate>();
-      const certsPerHolder = await Promise.all(
-        Array.from(targetHolderIds).map((id) => listTraceCertificatesByHolder(id))
-      );
-      certsPerHolder.forEach((list) => {
-        list.forEach((c) => certMap.set(c.certificateId, c));
-      });
-
-      if (authenticatedUser) {
-        try {
-          const apps = await listCertificateApplicationsByApplicant(holderId);
-          const appIdSet = new Set<string>(apps.map((a) => a.applicationId).filter(Boolean));
-
-          for (let i = 0; i < targetCoopOrgIds.length; i += 10) {
-            const orgChunk = targetCoopOrgIds.slice(i, i + 10);
-            if (orgChunk.length === 0) continue;
-            const targetSnap = await firebaseAdminDb
-              .collection("certificateApplications")
-              .where("targetCooperativeOrgId", "in", orgChunk)
-              .get();
-            targetSnap.forEach((doc) => {
-              const appId = (doc.data()?.applicationId as string | undefined) || doc.id;
-              if (appId) appIdSet.add(appId);
+            const memberFarmerIds = await getAffiliatedFarmerIds(authenticatedUser.userId);
+            memberFarmerIds.forEach((id) => {
+              if (id && id.trim()) targetHolders.add(id.trim());
             });
           }
-
-          const appIds = Array.from(appIdSet);
-          if (appIds.length > 0) {
-            const certsByApp = await listTraceCertificatesByApplicationIds(appIds);
-            certsByApp.forEach((c) => certMap.set(c.certificateId, c));
-          }
         } catch {
           // Non-fatal fallback
         }
       }
 
-      const certs = Array.from(certMap.values()).sort((a, b) =>
-        (b.issueDate || b.createdAt || "").localeCompare(a.issueDate || a.createdAt || "")
-      );
+      const certs = await loadAndReconcileCertificatesForScope({
+        targetHolders,
+        targetCoopOrgIds,
+        authenticatedUserId: authenticatedUser?.userId,
+      });
+
       return NextResponse.json({
         success: true,
         certificates: certs.map(toPublicTraceCertificate),
@@ -189,36 +292,30 @@ export async function GET(req: NextRequest) {
     if (authenticatedUser) {
       const actorInfo = await getCooperativeActorInfo(authenticatedUser.userId);
       const targetHolders = new Set<string>([authenticatedUser.userId]);
+      const targetCoopOrgIds = new Set<string>();
 
       if (actorInfo.isCooperative || actorInfo.cooperativeOrgIds.length > 0) {
-        actorInfo.cooperativeOrgIds.forEach((id) => targetHolders.add(id));
+        actorInfo.cooperativeOrgIds.forEach((id) => {
+          if (id && id.trim()) {
+            targetHolders.add(id.trim());
+            targetCoopOrgIds.add(id.trim());
+          }
+        });
         const memberFarmerIds = await getAffiliatedFarmerIds(authenticatedUser.userId);
-        memberFarmerIds.forEach((id) => targetHolders.add(id));
-      }
-
-      const certMap = new Map<string, TraceCertificate>();
-      const holderList = Array.from(targetHolders);
-
-      for (let i = 0; i < holderList.length; i += 10) {
-        const chunk = holderList.slice(i, i + 10);
-        if (chunk.length === 0) continue;
-        const [snapHolder, snapCurrent] = await Promise.all([
-          firebaseAdminDb.collection("certificates").where("holderId", "in", chunk).get(),
-          firebaseAdminDb.collection("certificates").where("currentHolderId", "in", chunk).get(),
-        ]);
-        snapHolder.forEach((doc) => {
-          const cert = doc.data() as TraceCertificate;
-          certMap.set(doc.id, cert);
-        });
-        snapCurrent.forEach((doc) => {
-          const cert = doc.data() as TraceCertificate;
-          certMap.set(doc.id, cert);
+        memberFarmerIds.forEach((id) => {
+          if (id && id.trim()) targetHolders.add(id.trim());
         });
       }
+
+      const certs = await loadAndReconcileCertificatesForScope({
+        targetHolders,
+        targetCoopOrgIds,
+        authenticatedUserId: authenticatedUser.userId,
+      });
 
       return NextResponse.json({
         success: true,
-        certificates: Array.from(certMap.values()).map(toPublicTraceCertificate),
+        certificates: certs.map(toPublicTraceCertificate),
       });
     }
 
