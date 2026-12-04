@@ -190,13 +190,14 @@ function FarmerCooperativeHubContent() {
       registrationNumber: "COOP-CMR",
       region: "South-West Region, Cameroon",
       headquartersAddress: "",
-      contactEmail: assoc.cooperativeEmail,
-      contactPhone: assoc.cooperativePhone,
+      contactEmail: assoc.cooperativeEmail || "",
+      contactPhone: assoc.cooperativePhone || "",
       status: "active",
       createdAt: assoc.associatedAt,
       updatedAt: assoc.updatedAt,
-      createdBy: "",
-    });
+      createdBy: (assoc as any).cooperativeUserId || "",
+      ...((assoc as any).cooperativeUserId ? { userId: (assoc as any).cooperativeUserId } : {}),
+    } as CooperativeOrganization);
     setSearchQueryInput("");
     setSearchResults([]);
     setSearchPerformed(false);
@@ -377,11 +378,21 @@ function FarmerCooperativeHubContent() {
       return;
     }
 
-    const coopName = selectedCoop.name;
+    const coopName = selectedCoop.name || "Cooperative";
     const coopEmail = selectedCoop.contactEmail || "";
     const coopPhone = selectedCoop.contactPhone || "";
     const coopId = selectedCoop.id;
-    const coopUserId = (selectedCoop as any).userId || undefined;
+    const rawCoopUserId =
+      (selectedCoop as any).userId ||
+      (selectedCoop as any).ownerId ||
+      (selectedCoop as any).createdBy ||
+      (selectedCoop as any).adminId ||
+      (selectedCoop as any).representativeUserId ||
+      "";
+    const coopUserId =
+      typeof rawCoopUserId === "string" && rawCoopUserId.trim()
+        ? rawCoopUserId.trim()
+        : undefined;
 
     if (farmScope === "single_farm" && !selectedSingleFarmId) {
       setError("Please select the specific farm to delegate.");
@@ -422,12 +433,12 @@ function FarmerCooperativeHubContent() {
     const associationId = editingAssociationId || `assoc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const now = new Date().toISOString();
 
-    const associationData: FarmerCooperativeAssociation & { cooperativeUserId?: string } = {
+    const rawAssociationData: FarmerCooperativeAssociation & { cooperativeUserId?: string } = {
       associationId,
       farmerId: user.uid,
       farmerName: user.displayName || user.email || "Farmer",
       cooperativeOrgId: coopId,
-      cooperativeUserId: coopUserId,
+      ...(coopUserId ? { cooperativeUserId: coopUserId } : {}),
       cooperativeOrgName: coopName,
       cooperativeEmail: coopEmail,
       cooperativePhone: coopPhone,
@@ -440,6 +451,10 @@ function FarmerCooperativeHubContent() {
       associatedAt: now,
       updatedAt: now,
     };
+
+    const associationData = Object.fromEntries(
+      Object.entries(rawAssociationData).filter(([, value]) => value !== undefined)
+    ) as FarmerCooperativeAssociation & { cooperativeUserId?: string };
 
     setSubmitting(true);
     setError(null);

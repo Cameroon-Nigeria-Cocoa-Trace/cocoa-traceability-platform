@@ -377,13 +377,17 @@ export async function POST(req: NextRequest) {
 
     if (action === "associate") {
       const now = new Date().toISOString();
+      const resolvedCoopUserId =
+        typeof cooperativeUserId === "string" && cooperativeUserId.trim()
+          ? cooperativeUserId.trim()
+          : undefined;
       const assoc: FarmerCooperativeAssociation & { cooperativeUserId?: string } = {
         associationId: associationId || `assoc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
         farmerId,
         farmerName: farmerName || "Farmer",
         cooperativeOrgId,
-        cooperativeUserId: cooperativeUserId || undefined,
-        cooperativeOrgName,
+        ...(resolvedCoopUserId ? { cooperativeUserId: resolvedCoopUserId } : {}),
+        cooperativeOrgName: cooperativeOrgName || "Cooperative",
         cooperativeEmail: cooperativeEmail || "",
         cooperativePhone: cooperativePhone || "",
         farmScope: farmScope || "all",
