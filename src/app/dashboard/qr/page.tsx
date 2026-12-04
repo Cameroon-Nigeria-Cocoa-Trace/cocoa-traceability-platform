@@ -40,7 +40,7 @@ import {
 } from "lucide-react";
 
 export default function QRTraceabilityPage() {
-  const { user } = useFirebase();
+  const { user, farms, userProfile, userRole, isCooperative, cooperativeProfile } = useFirebase();
 
   const apiClient = useMemo(() => {
     return createCocoaApiClient(async () => {
@@ -49,8 +49,52 @@ export default function QRTraceabilityPage() {
     });
   }, [user]);
 
+  const isCooperativeUser = useMemo(() => {
+    return (
+      userRole === "cooperative" ||
+      userProfile?.role === "cooperative" ||
+      isCooperative ||
+      Boolean(cooperativeProfile) ||
+      farms.some((f) => f.cooperativeOrgId || (f as unknown as { cooperative?: string }).cooperative)
+    );
+  }, [userRole, userProfile, isCooperative, cooperativeProfile, farms]);
+
+  const associatedFarmers = useMemo(() => {
+    const map = new Map<string, string>();
+    farms.forEach((f) => {
+      if (f.farmerId && f.farmerId !== user?.uid) {
+        map.set(f.farmerId, f.farmerName || `Farmer ${f.farmerId.slice(-6)}`);
+      }
+    });
+    return Array.from(map.entries()).map(([farmerId, farmerName]) => ({ farmerId, farmerName }));
+  }, [farms, user]);
+
+  const ownCoopHolderIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (user?.uid) {
+      ids.add(user.uid);
+      ids.add(`org_coop_${user.uid}`);
+      ids.add(`coop_usr_${user.uid}`);
+    }
+    if (cooperativeProfile?.cooperativeOrgId) ids.add(cooperativeProfile.cooperativeOrgId);
+    const up = userProfile as unknown as Record<string, unknown> | undefined;
+    for (const key of ["cooperativeOrgId", "cooperativeId", "organizationId"]) {
+      const val = up?.[key];
+      if (typeof val === "string" && val.trim()) ids.add(val.trim());
+    }
+    return ids;
+  }, [user, cooperativeProfile, userProfile]);
+
+  const isCooperativeDirectHolding = useCallback(
+    (h: CertificateHolding) => {
+      return h.holderType === "cooperative" || ownCoopHolderIds.has(h.holderId);
+    },
+    [ownCoopHolderIds]
+  );
+
   // Holdings list for packaging selection
   const [holdings, setHoldings] = useState<CertificateHolding[]>([]);
+  const [custodyScopeFilter, setCustodyScopeFilter] = useState<string>("ALL");
   const [selectedHoldingId, setSelectedHoldingId] = useState<string>("");
   const [packagingState, setPackagingState] = useState<HoldingPackagingState | null>(null);
 
@@ -86,23 +130,75 @@ export default function QRTraceabilityPage() {
   const [repackagingQR, setRepackagingQR] = useState<QRCode | null>(null);
   const [repackageNotes, setRepackageNotes] = useState<string>("");
 
+  // Active, non-depleted certified holdings eligible for QR package generation
+  const eligibleHoldings = useMemo(() => {
+    return holdings.filter((h) => {
+      const isUncertified =
+        Boolean((h as unknown as { isUncertified?: boolean }).isUncertified) ||
+        h.certificationType === "uncertified" ||
+        h.certificateId === "uncertified";
+      if (isUncertified) return false;
+      if (h.status === "depleted") return false;
+      if ((h.availableQuantityKg ?? 0) <= 0) return false;
+      return true;
+    });
+  }, [holdings]);
+
+  const filteredSelectableHoldings = useMemo(() => {
+    return eligibleHoldings.filter((h) => {
+      if (!isCooperativeUser || custodyScopeFilter === "ALL") {
+        return true;
+      }
+      if (custodyScopeFilter === "COOP_OWN") {
+        return isCooperativeDirectHolding(h);
+      }
+      const farmerFarmIds = new Set(
+        farms.filter((f) => f.farmerId === custodyScopeFilter).map((f) => f.id)
+      );
+      return (
+        h.holderId === custodyScopeFilter ||
+        (h.holderType === "farmer" && farmerFarmIds.has(h.farmId))
+      );
+    });
+  }, [eligibleHoldings, isCooperativeUser, custodyScopeFilter, farms, isCooperativeDirectHolding]);
+
+  const ownEligibleCount = useMemo(() => {
+    return eligibleHoldings.filter((h) => isCooperativeDirectHolding(h)).length;
+  }, [eligibleHoldings, isCooperativeDirectHolding]);
+
+  // Keep selectedHoldingId synchronized with active non-depleted holdings only
+  useEffect(() => {
+    if (filteredSelectableHoldings.length === 0) {
+      if (selectedHoldingId !== "") {
+        setSelectedHoldingId("");
+      }
+      return;
+    }
+    const stillValid = filteredSelectableHoldings.some(
+      (h) => h.holdingId === selectedHoldingId
+    );
+    if (!selectedHoldingId || !stillValid) {
+      setSelectedHoldingId(filteredSelectableHoldings[0].holdingId);
+    }
+  }, [filteredSelectableHoldings, selectedHoldingId]);
+
   // 1. Load Holdings
   const loadHoldings = useCallback(async () => {
     if (!user) return;
     try {
       const res = await apiClient.get<{ success: boolean; holdings: CertificateHolding[] }>(
-        "/api/certificate-holdings"
+        "/api/certificate-holdings",
+        {
+          params: { holderId: user.uid },
+        }
       );
       if (res && res.success && Array.isArray(res.holdings)) {
         setHoldings(res.holdings);
-        if (res.holdings.length > 0 && !selectedHoldingId) {
-          setSelectedHoldingId(res.holdings[0].holdingId);
-        }
       }
     } catch (err: unknown) {
       console.warn("Could not fetch holdings:", err);
     }
-  }, [apiClient, user, selectedHoldingId]);
+  }, [apiClient, user]);
 
   // 2. Load QR Packages & Packaging State for selected holding
   const loadQRPackages = useCallback(async () => {
@@ -157,10 +253,10 @@ export default function QRTraceabilityPage() {
     }
   }, [user, loadQRPackages]);
 
-  // Selected Holding Object
+  // Selected Holding Object (restricted to active selectable holdings)
   const currentHolding = useMemo(() => {
-    return holdings.find((h) => h.holdingId === selectedHoldingId) || null;
-  }, [holdings, selectedHoldingId]);
+    return filteredSelectableHoldings.find((h) => h.holdingId === selectedHoldingId) || null;
+  }, [filteredSelectableHoldings, selectedHoldingId]);
 
   // Generate QR Image Data URL (encoding the full verification URL) when previewQR opens
   useEffect(() => {
@@ -571,25 +667,56 @@ export default function QRTraceabilityPage() {
                   Source Custody Holding
                 </span>
                 <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                  {isCooperativeUser && (
+                    <select
+                      aria-label="Filter holdings by custody scope"
+                      value={custodyScopeFilter}
+                      onChange={(e) => setCustodyScopeFilter(e.target.value)}
+                      className="bg-stone-800 border border-stone-700 text-white text-sm rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                    >
+                      <option value="ALL">
+                        All Eligible ({eligibleHoldings.length})
+                      </option>
+                      <option value="COOP_OWN">
+                        Cooperative Held Certificates ({ownEligibleCount})
+                      </option>
+                      {associatedFarmers.map((f) => (
+                        <option key={f.farmerId} value={f.farmerId}>
+                          Farmer: {f.farmerName} ({f.farmerId.slice(-6)})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
                   <select
                     value={selectedHoldingId}
                     onChange={(e) => setSelectedHoldingId(e.target.value)}
                     className="bg-stone-800 border border-stone-700 text-white text-sm rounded-lg px-3 py-2 focus:ring-2 focus:ring-emerald-500 focus:outline-none min-w-[300px] tabular-nums"
                   >
-                    {holdings.length === 0 ? (
-                      <option value="">No custody holdings found</option>
+                    {filteredSelectableHoldings.length === 0 ? (
+                      <option value="">No active non-depleted holdings with available stock</option>
                     ) : (
-                      holdings.map((h) => (
-                        <option key={h.holdingId} value={h.holdingId}>
-                          Lot #{h.lotId} — {h.certificateNumber} — {h.availableQuantityKg} kg available ({h.holderType}, {h.status})
-                        </option>
-                      ))
+                      filteredSelectableHoldings.map((h) => {
+                        const custodyLabel = isCooperativeUser
+                          ? isCooperativeDirectHolding(h)
+                            ? "Cooperative Held"
+                            : "Associated Farmer"
+                          : h.holderType;
+                        return (
+                          <option key={h.holdingId} value={h.holdingId}>
+                            Lot #{h.lotId} — {h.certificateNumber} — {h.availableQuantityKg} kg available ({custodyLabel}, {h.status})
+                          </option>
+                        );
+                      })
                     )}
                   </select>
 
                   {currentHolding && (
                     <span className="text-xs text-stone-300 tabular-nums">
-                      Cert #{currentHolding.certificateNumber} · Holder: {currentHolding.holderType.toUpperCase()}
+                      Cert #{currentHolding.certificateNumber} · Holder:{" "}
+                      {isCooperativeUser && isCooperativeDirectHolding(currentHolding)
+                        ? "COOPERATIVE (OWN)"
+                        : currentHolding.holderType.toUpperCase()}
                       {currentHolding.sourceTransferId ? " · Received via transfer/purchase (generate new QR here)" : ""}
                     </span>
                   )}

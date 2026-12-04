@@ -108,9 +108,21 @@ async function resolveAuthorizedHolderIds(userId: string): Promise<string[]> {
           targetHolders.add(val.trim());
         }
       }
+      for (const arrField of ["cooperativeOrgIds", "organizationIds"] as const) {
+        const arr = uData[arrField];
+        if (Array.isArray(arr)) {
+          for (const entry of arr) {
+            if (typeof entry === "string" && entry.trim()) {
+              targetHolders.add(entry.trim());
+            }
+          }
+        }
+      }
     }
 
     const orgCollections = [
+      "cooperatives",
+      "cooperative_organizations",
       "agents",
       "agent_organizations",
       "warehouses",
@@ -208,19 +220,29 @@ async function syncCompletedTradesToHoldings() {
  * This self-heals legacy or out-of-band certificates that were issued without
  * creating their initial holding custody unit.
  */
-async function syncCertificatesToHoldingsForHolders(holderIds: string[]) {
+async function syncCertificatesToHoldingsForHolders(
+  holderIds: string[],
+  callerUserId?: string
+) {
   if (holderIds.length === 0) return;
 
   try {
     const holderSet = new Set(holderIds);
     const certMap = new Map<string, Record<string, unknown>>();
+    let callerCoopOrgIds = new Set<string>();
+    if (callerUserId) {
+      const actorInfo = await getCooperativeActorInfo(callerUserId).catch(() => null);
+      if (actorInfo?.isCooperative) {
+        callerCoopOrgIds = new Set([callerUserId, ...actorInfo.cooperativeOrgIds]);
+      }
+    }
 
-    // 1. Direct certificate lookups by holderId and currentHolderId
+    // 1. Direct certificate lookups by holderId, currentHolderId, and cooperativeOrgId
     for (let i = 0; i < holderIds.length; i += 10) {
       const chunk = holderIds.slice(i, i + 10);
       if (chunk.length === 0) continue;
 
-      const [byHolder, byCurrentHolder, appsByApplicant] = await Promise.all([
+      const [byHolder, byCurrentHolder, byCoopOrg, appsByApplicant, appsByTargetCoop] = await Promise.all([
         firebaseAdminDb
           .collection("certificates")
           .where("holderId", "in", chunk)
@@ -232,29 +254,62 @@ async function syncCertificatesToHoldingsForHolders(holderIds: string[]) {
           .get()
           .catch(() => null),
         firebaseAdminDb
+          .collection("certificates")
+          .where("cooperativeOrgId", "in", chunk)
+          .get()
+          .catch(() => null),
+        firebaseAdminDb
           .collection("certificateApplications")
           .where("applicantId", "in", chunk)
+          .get()
+          .catch(() => null),
+        firebaseAdminDb
+          .collection("certificateApplications")
+          .where("targetCooperativeOrgId", "in", chunk)
           .get()
           .catch(() => null),
       ]);
 
       byHolder?.forEach((d) => certMap.set(d.id, d.data()));
       byCurrentHolder?.forEach((d) => certMap.set(d.id, d.data()));
+      byCoopOrg?.forEach((d) => certMap.set(d.id, d.data()));
 
       // 2. Certificates linked to the actor's approved applications
       const approvedAppIds: string[] = [];
-      appsByApplicant?.forEach((d) => {
-        const app = d.data();
-        if (app.status === "approved") {
-          const appId = typeof app.applicationId === "string" && app.applicationId.trim()
-            ? app.applicationId.trim()
-            : d.id;
-          approvedAppIds.push(appId);
-        }
-      });
+      for (const appSnap of [appsByApplicant, appsByTargetCoop]) {
+        appSnap?.forEach((d) => {
+          const app = d.data();
+          if (app.status === "approved") {
+            const appId =
+              typeof app.applicationId === "string" && app.applicationId.trim()
+                ? app.applicationId.trim()
+                : d.id;
+            approvedAppIds.push(appId);
+          }
+        });
+      }
 
-      for (let j = 0; j < approvedAppIds.length; j += 10) {
-        const appChunk = approvedAppIds.slice(j, j + 10);
+      if (i === 0 && callerUserId) {
+        const appsByAppliedBy = await firebaseAdminDb
+          .collection("certificateApplications")
+          .where("appliedBy", "==", callerUserId)
+          .get()
+          .catch(() => null);
+        appsByAppliedBy?.forEach((d) => {
+          const app = d.data();
+          if (app.status === "approved") {
+            const appId =
+              typeof app.applicationId === "string" && app.applicationId.trim()
+                ? app.applicationId.trim()
+                : d.id;
+            approvedAppIds.push(appId);
+          }
+        });
+      }
+
+      const uniqueApprovedAppIds = Array.from(new Set(approvedAppIds));
+      for (let j = 0; j < uniqueApprovedAppIds.length; j += 10) {
+        const appChunk = uniqueApprovedAppIds.slice(j, j + 10);
         if (appChunk.length === 0) continue;
         const certsByApp = await firebaseAdminDb
           .collection("certificates")
@@ -271,7 +326,7 @@ async function syncCertificatesToHoldingsForHolders(holderIds: string[]) {
       const chunk = holderIds.slice(i, i + 10);
       if (chunk.length === 0) continue;
 
-      const [lotsByCreator, lotsByFarmer] = await Promise.all([
+      const [lotsByCreator, lotsByFarmer, lotsByCoop] = await Promise.all([
         firebaseAdminDb
           .collection("cocoaLots")
           .where("createdBy", "in", chunk)
@@ -282,9 +337,14 @@ async function syncCertificatesToHoldingsForHolders(holderIds: string[]) {
           .where("farmerId", "in", chunk)
           .get()
           .catch(() => null),
+        firebaseAdminDb
+          .collection("cocoaLots")
+          .where("cooperativeOrgId", "in", chunk)
+          .get()
+          .catch(() => null),
       ]);
 
-      for (const snap of [lotsByCreator, lotsByFarmer]) {
+      for (const snap of [lotsByCreator, lotsByFarmer, lotsByCoop]) {
         snap?.forEach((d) => {
           const lot = d.data();
           const certQty = Number(lot.certifiedQuantityKg || 0);
@@ -308,11 +368,74 @@ async function syncCertificatesToHoldingsForHolders(holderIds: string[]) {
       certsByLot?.forEach((d) => {
         const data = d.data();
         const effectiveHolder = String(data.currentHolderId || data.holderId || "").trim();
-        // Only pull in certificates whose current holder is one of this actor's authorized IDs
         if (!effectiveHolder || holderSet.has(effectiveHolder)) {
           certMap.set(d.id, data);
         }
       });
+    }
+
+    // 4. Reconcile any completed inbound transfers to these holders if their destination holding doc is missing
+    for (let i = 0; i < holderIds.length; i += 10) {
+      const chunk = holderIds.slice(i, i + 10);
+      if (chunk.length === 0) continue;
+      const inboundTransfersSnap = await firebaseAdminDb
+        .collection("certificateTransfers")
+        .where("destinationHolderId", "in", chunk)
+        .get()
+        .catch(() => null);
+
+      if (inboundTransfersSnap && !inboundTransfersSnap.empty) {
+        for (const tDoc of inboundTransfersSnap.docs) {
+          const t = tDoc.data();
+          if (String(t.transferStatus || "").toLowerCase() !== "completed") continue;
+          const destHoldingId = typeof t.destinationHoldingId === "string" ? t.destinationHoldingId.trim() : "";
+          const transferQty = Number(t.quantityKg || 0);
+          if (!destHoldingId || transferQty <= 0) continue;
+
+          const destRef = firebaseAdminDb.collection("certificateHoldings").doc(destHoldingId);
+          const destSnap = await destRef.get();
+          if (destSnap.exists) continue;
+
+          // Compute any already-recorded outbound transfers or trades if needed
+          const outboundTransfersSnap = await firebaseAdminDb
+            .collection("certificateTransfers")
+            .where("sourceHoldingId", "==", destHoldingId)
+            .get()
+            .catch(() => null);
+          let deductedQty = 0;
+          outboundTransfersSnap?.forEach((oDoc) => {
+            const o = oDoc.data();
+            if (String(o.transferStatus || "").toLowerCase() === "completed") {
+              deductedQty += Number(o.quantityKg || 0);
+            }
+          });
+          const remainingQty = Math.max(0, transferQty - deductedQty);
+          const now = new Date().toISOString();
+
+          const reconstructedHolding: CertificateHolding = {
+            holdingId: destHoldingId,
+            certificateId: String(t.certificateId || ""),
+            certificateNumber:
+              typeof t.certificateNumber === "string" && t.certificateNumber.trim()
+                ? t.certificateNumber.trim()
+                : `CERT-${String(t.certificateId || destHoldingId).slice(-6).toUpperCase()}`,
+            lotId: String(t.lotId || ""),
+            farmId: String(t.farmId || ""),
+            holderId: String(t.destinationHolderId || ""),
+            holderType: normalizeHolderType(t.destinationHolderType),
+            quantityKg: transferQty,
+            availableQuantityKg: remainingQty,
+            sourceTransferId: String(t.transferId || tDoc.id),
+            status: remainingQty <= 0 ? "depleted" : remainingQty < transferQty ? "partially_transferred" : "active",
+            certificationType: "certified",
+            isUncertified: false,
+            createdBy: String(t.initiatedBy || t.destinationHolderId || ""),
+            createdAt: typeof t.createdAt === "string" ? t.createdAt : now,
+            updatedAt: now,
+          };
+          await destRef.set(reconstructedHolding, { merge: true });
+        }
+      }
     }
 
     if (certMap.size === 0) return;
@@ -340,19 +463,34 @@ async function syncCertificatesToHoldingsForHolders(holderIds: string[]) {
         continue;
       }
 
-      // Check if ANY holding already exists for this certificate
-      const existingHoldingsSnap = await firebaseAdminDb
+      // Check if a holding already exists for THIS certificate AND THIS effective holder
+      const existingHolderHoldingSnap = await firebaseAdminDb
         .collection("certificateHoldings")
         .where("certificateId", "==", certId)
+        .where("holderId", "==", effectiveHolderId)
         .limit(1)
         .get();
 
-      if (!existingHoldingsSnap.empty) {
+      if (!existingHolderHoldingSnap.empty) {
         continue;
       }
 
-      const holdingId = `holding_init_${certId}`;
+      // Avoid overwriting an existing farmer/root holding_init_<certId> belonging to another holder
+      const defaultHoldingId = `holding_init_${certId}`;
+      const defaultHoldingRef = firebaseAdminDb.collection("certificateHoldings").doc(defaultHoldingId);
+      const defaultHoldingSnap = await defaultHoldingRef.get();
+
+      const sanitizedHolderSuffix = effectiveHolderId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24);
+      const holdingId = !defaultHoldingSnap.exists
+        ? defaultHoldingId
+        : `holding_cust_${certId}_${sanitizedHolderSuffix}`;
       const holdingRef = firebaseAdminDb.collection("certificateHoldings").doc(holdingId);
+
+      const resolvedHolderType = normalizeHolderType(
+        cert.currentHolderType ||
+          (callerCoopOrgIds.has(effectiveHolderId) ? "cooperative" : cert.holderType)
+      );
+
       const holdingDoc: CertificateHolding = {
         holdingId,
         certificateId: certId,
@@ -363,7 +501,7 @@ async function syncCertificatesToHoldingsForHolders(holderIds: string[]) {
         lotId: typeof cert.lotId === "string" ? cert.lotId.trim() : "",
         farmId: typeof cert.farmId === "string" ? cert.farmId.trim() : "",
         holderId: effectiveHolderId,
-        holderType: normalizeHolderType(cert.holderType),
+        holderType: resolvedHolderType,
         quantityKg: certifiedQty,
         availableQuantityKg: certifiedQty,
         status: "active",
@@ -436,7 +574,7 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      await syncCertificatesToHoldingsForHolders(queryHolders);
+      await syncCertificatesToHoldingsForHolders(queryHolders, userId);
 
       const holdingMap = new Map<string, CertificateHolding>();
       for (let i = 0; i < queryHolders.length; i += 10) {
@@ -454,9 +592,21 @@ export async function GET(req: NextRequest) {
         });
       }
 
+      const sortedHoldings = Array.from(holdingMap.values()).sort((a, b) => {
+        const aDepleted = a.status === "depleted" || (a.availableQuantityKg ?? 0) <= 0;
+        const bDepleted = b.status === "depleted" || (b.availableQuantityKg ?? 0) <= 0;
+        if (aDepleted !== bDepleted) return aDepleted ? 1 : -1;
+        const aCoop = a.holderType === "cooperative" ? 0 : 1;
+        const bCoop = b.holderType === "cooperative" ? 0 : 1;
+        if (aCoop !== bCoop) return aCoop - bCoop;
+        const aTime = new Date(a.updatedAt || a.createdAt || 0).getTime();
+        const bTime = new Date(b.updatedAt || b.createdAt || 0).getTime();
+        return bTime - aTime;
+      });
+
       return NextResponse.json({
         success: true,
-        holdings: Array.from(holdingMap.values()),
+        holdings: sortedHoldings,
       });
     }
 
@@ -473,7 +623,7 @@ export async function GET(req: NextRequest) {
           const certData = certDoc.data() || {};
           const effectiveHolder = String(certData.currentHolderId || certData.holderId || "").trim();
           if (effectiveHolder) {
-            await syncCertificatesToHoldingsForHolders([effectiveHolder]);
+            await syncCertificatesToHoldingsForHolders([effectiveHolder], userId);
             snap = await firebaseAdminDb
               .collection("certificateHoldings")
               .where("certificateId", "==", cleanCertId)
@@ -488,7 +638,7 @@ export async function GET(req: NextRequest) {
 
     if (userId) {
       const holderList = await resolveAuthorizedHolderIds(userId);
-      await syncCertificatesToHoldingsForHolders(holderList);
+      await syncCertificatesToHoldingsForHolders(holderList, userId);
 
       const holdingMap = new Map<string, CertificateHolding>();
 
@@ -504,9 +654,21 @@ export async function GET(req: NextRequest) {
         });
       }
 
+      const sortedHoldings = Array.from(holdingMap.values()).sort((a, b) => {
+        const aDepleted = a.status === "depleted" || (a.availableQuantityKg ?? 0) <= 0;
+        const bDepleted = b.status === "depleted" || (b.availableQuantityKg ?? 0) <= 0;
+        if (aDepleted !== bDepleted) return aDepleted ? 1 : -1;
+        const aCoop = a.holderType === "cooperative" ? 0 : 1;
+        const bCoop = b.holderType === "cooperative" ? 0 : 1;
+        if (aCoop !== bCoop) return aCoop - bCoop;
+        const aTime = new Date(a.updatedAt || a.createdAt || 0).getTime();
+        const bTime = new Date(b.updatedAt || b.createdAt || 0).getTime();
+        return bTime - aTime;
+      });
+
       return NextResponse.json({
         success: true,
-        holdings: Array.from(holdingMap.values()),
+        holdings: sortedHoldings,
       });
     }
 

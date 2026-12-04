@@ -145,9 +145,13 @@ export async function getCooperativeActorInfo(userId: string): Promise<Cooperati
         coopCreatedSnap,
         coopAdminSnap,
         coopUserSnap,
+        coopOwnerSnap,
+        coopRepSnap,
         orgCreatedSnap,
         orgAdminSnap,
         orgUserSnap,
+        orgOwnerSnap,
+        orgRepSnap,
       ] = await Promise.all([
         firebaseAdminAuth.getUser(cleanUid).catch(() => null),
         firebaseAdminDb.collection("admins").doc(cleanUid).get().catch(trackErr),
@@ -158,12 +162,21 @@ export async function getCooperativeActorInfo(userId: string): Promise<Cooperati
         firebaseAdminDb.collection("cooperatives").where("createdBy", "==", cleanUid).get().catch(trackErr),
         firebaseAdminDb.collection("cooperatives").where("adminId", "==", cleanUid).get().catch(trackErr),
         firebaseAdminDb.collection("cooperatives").where("userId", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperatives").where("ownerId", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperatives").where("representativeUserId", "==", cleanUid).get().catch(trackErr),
         firebaseAdminDb.collection("cooperative_organizations").where("createdBy", "==", cleanUid).get().catch(trackErr),
         firebaseAdminDb.collection("cooperative_organizations").where("adminId", "==", cleanUid).get().catch(trackErr),
         firebaseAdminDb.collection("cooperative_organizations").where("userId", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperative_organizations").where("ownerId", "==", cleanUid).get().catch(trackErr),
+        firebaseAdminDb.collection("cooperative_organizations").where("representativeUserId", "==", cleanUid).get().catch(trackErr),
       ]);
 
       const uData = userDoc && userDoc.exists ? userDoc.data() : undefined;
+      const actorEmail =
+        (typeof userRecord?.email === "string" && userRecord.email.trim()) ||
+        (typeof uData?.email === "string" && uData.email.trim()) ||
+        "";
+
       const roleFromUser = uData?.role || uData?.accountType;
       const isAdmin =
         userRecord?.customClaims?.admin === true ||
@@ -197,6 +210,17 @@ export async function getCooperativeActorInfo(userId: string): Promise<Cooperati
         if (uData.organizationId) {
           orgIds.add(String(uData.organizationId));
         }
+        for (const arrField of ["cooperativeOrgIds", "organizationIds"] as const) {
+          const arr = uData[arrField];
+          if (Array.isArray(arr)) {
+            for (const entry of arr) {
+              if (typeof entry === "string" && entry.trim()) {
+                orgIds.add(entry.trim());
+                if (!primaryOrgId) primaryOrgId = entry.trim();
+              }
+            }
+          }
+        }
       }
 
       for (const snap of [profileSnap, altProfileSnap, ...(queryProfileSnap?.docs || [])]) {
@@ -204,13 +228,16 @@ export async function getCooperativeActorInfo(userId: string): Promise<Cooperati
         const pData = snap.data();
         isCoop = true;
         orgIds.add(cleanUid);
-        if (pData?.cooperativeOrgId) {
-          orgIds.add(String(pData.cooperativeOrgId));
-          if (!primaryOrgId) primaryOrgId = String(pData.cooperativeOrgId);
+        for (const key of ["cooperativeOrgId", "cooperativeId", "organizationId", "orgId"] as const) {
+          const val = pData?.[key];
+          if (typeof val === "string" && val.trim()) {
+            orgIds.add(val.trim());
+            if (!primaryOrgId) primaryOrgId = val.trim();
+          }
         }
       }
 
-      for (const snap of [coopCreatedSnap, coopAdminSnap, coopUserSnap]) {
+      for (const snap of [coopCreatedSnap, coopAdminSnap, coopUserSnap, coopOwnerSnap, coopRepSnap]) {
         if (!snap) continue;
         snap.forEach((doc) => {
           isCoop = true;
@@ -221,7 +248,7 @@ export async function getCooperativeActorInfo(userId: string): Promise<Cooperati
         });
       }
 
-      for (const snap of [orgCreatedSnap, orgAdminSnap, orgUserSnap]) {
+      for (const snap of [orgCreatedSnap, orgAdminSnap, orgUserSnap, orgOwnerSnap, orgRepSnap]) {
         if (!snap) continue;
         snap.forEach((doc) => {
           isCoop = true;
@@ -233,8 +260,36 @@ export async function getCooperativeActorInfo(userId: string): Promise<Cooperati
         });
       }
 
+      if (actorEmail) {
+        const [
+          coopByEmail,
+          coopByContactEmail,
+          orgByEmail,
+          orgByContactEmail,
+        ] = await Promise.all([
+          firebaseAdminDb.collection("cooperatives").where("email", "==", actorEmail).get().catch(trackErr),
+          firebaseAdminDb.collection("cooperatives").where("contactEmail", "==", actorEmail).get().catch(trackErr),
+          firebaseAdminDb.collection("cooperative_organizations").where("email", "==", actorEmail).get().catch(trackErr),
+          firebaseAdminDb.collection("cooperative_organizations").where("contactEmail", "==", actorEmail).get().catch(trackErr),
+        ]);
+
+        for (const snap of [coopByEmail, coopByContactEmail, orgByEmail, orgByContactEmail]) {
+          if (!snap) continue;
+          snap.forEach((doc) => {
+            isCoop = true;
+            orgIds.add(doc.id);
+            const data = doc.data();
+            if (data?.id) orgIds.add(String(data.id));
+            if (data?.cooperativeOrgId) orgIds.add(String(data.cooperativeOrgId));
+            if (!primaryOrgId) primaryOrgId = data?.id ? String(data.id) : doc.id;
+          });
+        }
+      }
+
       if (isCoop) {
         orgIds.add(cleanUid);
+        orgIds.add(`org_coop_${cleanUid}`);
+        orgIds.add(`coop_usr_${cleanUid}`);
       }
 
       const info: CooperativeActorInfo = {
@@ -511,7 +566,9 @@ export async function isCooperativeAuthorizedForHolding(
         uData?.cooperativeOrgId === cleanHolderId ||
         uData?.cooperativeId === cleanHolderId ||
         uData?.agentId === cleanHolderId ||
-        uData?.warehouseId === cleanHolderId
+        uData?.warehouseId === cleanHolderId ||
+        (Array.isArray(uData?.cooperativeOrgIds) && uData.cooperativeOrgIds.includes(cleanHolderId)) ||
+        (Array.isArray(uData?.organizationIds) && uData.organizationIds.includes(cleanHolderId))
       ) {
         return true;
       }
@@ -534,7 +591,13 @@ export async function isCooperativeAuthorizedForHolding(
       for (const orgSnap of [coopDoc, orgDoc]) {
         if (!orgSnap.exists) continue;
         const d = orgSnap.data();
-        if (d?.createdBy === cleanActor || d?.adminId === cleanActor || d?.userId === cleanActor) {
+        if (
+          d?.createdBy === cleanActor ||
+          d?.adminId === cleanActor ||
+          d?.userId === cleanActor ||
+          d?.ownerId === cleanActor ||
+          d?.representativeUserId === cleanActor
+        ) {
           return true;
         }
       }

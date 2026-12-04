@@ -34,7 +34,7 @@ import {
 } from "lucide-react";
 
 export default function CertificateHoldingsPage() {
-  const { user, farms, userProfile, userRole, isCooperative } = useFirebase();
+  const { user, farms, userProfile, userRole, isCooperative, cooperativeProfile } = useFirebase();
 
   const apiClient = useMemo(() => {
     return createCocoaApiClient(async () => {
@@ -48,9 +48,10 @@ export default function CertificateHoldingsPage() {
       userRole === "cooperative" ||
       userProfile?.role === "cooperative" ||
       isCooperative ||
+      Boolean(cooperativeProfile) ||
       farms.some((f) => f.cooperativeOrgId || (f as unknown as { cooperative?: string }).cooperative)
     );
-  }, [userRole, userProfile, isCooperative, farms]);
+  }, [userRole, userProfile, isCooperative, cooperativeProfile, farms]);
 
   const [selectedFarmerFilter, setSelectedFarmerFilter] = useState<string>("ALL");
 
@@ -63,6 +64,29 @@ export default function CertificateHoldingsPage() {
     });
     return Array.from(map.entries()).map(([farmerId, farmerName]) => ({ farmerId, farmerName }));
   }, [farms, user]);
+
+  const ownCoopHolderIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (user?.uid) {
+      ids.add(user.uid);
+      ids.add(`org_coop_${user.uid}`);
+      ids.add(`coop_usr_${user.uid}`);
+    }
+    if (cooperativeProfile?.cooperativeOrgId) ids.add(cooperativeProfile.cooperativeOrgId);
+    const up = userProfile as unknown as Record<string, unknown> | undefined;
+    for (const key of ["cooperativeOrgId", "cooperativeId", "organizationId"]) {
+      const val = up?.[key];
+      if (typeof val === "string" && val.trim()) ids.add(val.trim());
+    }
+    return ids;
+  }, [user, cooperativeProfile, userProfile]);
+
+  const isCooperativeDirectHolding = useCallback(
+    (h: CertificateHolding) => {
+      return h.holderType === "cooperative" || ownCoopHolderIds.has(h.holderId);
+    },
+    [ownCoopHolderIds]
+  );
 
   const [holdings, setHoldings] = useState<CertificateHolding[]>([]);
   const [loading, setLoading] = useState(false);
@@ -145,16 +169,28 @@ export default function CertificateHoldingsPage() {
     }
   };
 
+  // Custody Scope Holdings (Cooperative Direct vs Associated Farmers)
+  const scopedHoldings = useMemo(() => {
+    return holdings.filter((h) => {
+      if (!isCooperativeUser || selectedFarmerFilter === "ALL") {
+        return true;
+      }
+      if (selectedFarmerFilter === "COOP_OWN") {
+        return isCooperativeDirectHolding(h);
+      }
+      const farmerFarmIds = new Set(
+        farms.filter((f) => f.farmerId === selectedFarmerFilter).map((f) => f.id)
+      );
+      return (
+        h.holderId === selectedFarmerFilter ||
+        (h.holderType === "farmer" && farmerFarmIds.has(h.farmId))
+      );
+    });
+  }, [holdings, isCooperativeUser, selectedFarmerFilter, farms, isCooperativeDirectHolding]);
+
   // Filtered Holdings
   const filteredHoldings = useMemo(() => {
-    return holdings.filter((h) => {
-      if (isCooperativeUser && selectedFarmerFilter !== "ALL") {
-        const farmerFarmIds = new Set(farms.filter(f => f.farmerId === selectedFarmerFilter).map(f => f.id));
-        if (!farmerFarmIds.has(h.farmId) && h.holderId !== selectedFarmerFilter) {
-          return false;
-        }
-      }
-
+    return scopedHoldings.filter((h) => {
       const matchesStatus =
         statusFilter === "all" || h.status === statusFilter;
       const matchesSearch =
@@ -164,18 +200,22 @@ export default function CertificateHoldingsPage() {
         h.lotId.toLowerCase().includes(searchQuery.toLowerCase());
       return matchesStatus && matchesSearch;
     });
-  }, [holdings, statusFilter, searchQuery, isCooperativeUser, selectedFarmerFilter, farms]);
+  }, [scopedHoldings, statusFilter, searchQuery]);
 
   // Inventory Totals
   const activeVolume = useMemo(() => {
-    return holdings
+    return scopedHoldings
       .filter((h) => h.status === "active" || h.status === "partially_transferred")
       .reduce((sum, h) => sum + (h.availableQuantityKg || 0), 0);
-  }, [holdings]);
+  }, [scopedHoldings]);
 
   const totalCertifiedCustody = useMemo(() => {
-    return holdings.reduce((sum, h) => sum + (h.quantityKg || 0), 0);
-  }, [holdings]);
+    return scopedHoldings.reduce((sum, h) => sum + (h.quantityKg || 0), 0);
+  }, [scopedHoldings]);
+
+  const ownCoopHoldingsCount = useMemo(() => {
+    return holdings.filter((h) => isCooperativeDirectHolding(h)).length;
+  }, [holdings, isCooperativeDirectHolding]);
 
   return (
     <div className="min-h-screen bg-[#f7f8f3] text-[#10251d]">
@@ -187,18 +227,23 @@ export default function CertificateHoldingsPage() {
         {isCooperativeUser && (
           <div className="mb-6 rounded-3xl border border-[#dfe7d8] bg-white p-5 shadow-sm">
             <label htmlFor="farmerFilter" className="block text-xs font-bold text-[#6f7e73] uppercase tracking-wider mb-1">
-              Associated Farmer Filter
+              Custody Scope Filter
             </label>
             <select
               id="farmerFilter"
               value={selectedFarmerFilter}
               onChange={(e) => setSelectedFarmerFilter(e.target.value)}
-              className="w-full sm:w-80 rounded-xl border border-[#dfe7d8] bg-[#fafcf9] p-3 text-xs font-bold text-[#10251d] outline-none focus:border-[#2d6130]"
+              className="w-full sm:w-96 rounded-xl border border-[#dfe7d8] bg-[#fafcf9] p-3 text-xs font-bold text-[#10251d] outline-none focus:border-[#2d6130]"
             >
-              <option value="ALL">All Associated Farmers ({associatedFarmers.length})</option>
+              <option value="ALL">
+                All Holdings (Cooperative &amp; Associated Farmers · {holdings.length})
+              </option>
+              <option value="COOP_OWN">
+                Cooperative Held Certificates (Own · {ownCoopHoldingsCount})
+              </option>
               {associatedFarmers.map((f) => (
                 <option key={f.farmerId} value={f.farmerId}>
-                  {f.farmerName} ({f.farmerId.slice(-6)})
+                  Farmer: {f.farmerName} ({f.farmerId.slice(-6)})
                 </option>
               ))}
             </select>
@@ -255,7 +300,7 @@ export default function CertificateHoldingsPage() {
               <Layers size={16} className="text-[#2d6130]" />
             </div>
             <div className="mt-3 text-2xl font-black text-[#10251d]">
-              {holdings.length} <span className="text-sm font-semibold text-[#57655d]">holding(s)</span>
+              {scopedHoldings.length} <span className="text-sm font-semibold text-[#57655d]">holding(s)</span>
             </div>
             <p className="mt-1 text-[11px] text-[#57655d]">
               Distinct holding anchors preserved permanently in ledger
@@ -394,10 +439,23 @@ export default function CertificateHoldingsPage() {
                     <span className="font-mono text-[10px] text-[#6f7e73] block truncate">
                       ID: {holding.holdingId}
                     </span>
-                    <div className="mt-1 flex items-center gap-1.5 text-xs text-[#57655d]">
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#57655d]">
                       <span className="capitalize font-semibold text-[#10251d]">
                         Holder Role: {holding.holderType}
                       </span>
+                      {isCooperativeUser && (
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            isCooperativeDirectHolding(holding)
+                              ? "bg-[#0b3528] text-white"
+                              : "bg-[#f3f6f0] text-[#57655d] border border-[#dfe7d8]"
+                          }`}
+                        >
+                          {isCooperativeDirectHolding(holding)
+                            ? "Held by Your Cooperative"
+                            : "Associated Farmer Custody"}
+                        </span>
+                      )}
                     </div>
                   </div>
 
